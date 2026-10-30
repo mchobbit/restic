@@ -306,10 +306,11 @@ func NodeRestoreMetadata(node *data.Node, path string, warn func(msg string), xa
 	if err != nil {
 		// It is common to have permission errors for folders like /home
 		// unless you're running as root, so ignore those.
-		if os.Geteuid() > 0 && errors.Is(err, os.ErrPermission) {
+		rest, warnings := SplitWarnings(err)
+		if os.Geteuid() > 0 && errors.Is(rest, os.ErrPermission) {
 			debug.Log("not running as root, ignoring permission error for %v: %v",
 				path, err)
-			return nil
+			return errors.Join(warnings...)
 		}
 		debug.Log("restoreMetadata(%s) error %v", path, err)
 	}
@@ -331,9 +332,14 @@ func nodeRestoreMetadata(node *data.Node, path string, warn func(msg string), xa
 		}
 	}
 
+	// BackOtter: the warnings among the generic attributes' errors (a file
+	// system without project IDs, a malformed attribute) are all returned,
+	// joined after the first error, for the restorer to warn about.
+	var warnings []error
 	if err := nodeRestoreGenericAttributes(node, path, warn); err != nil {
 		debug.Log("error restoring generic attributes for %v: %v", path, err)
-		if firsterr == nil {
+		err, warnings = SplitWarnings(err)
+		if err != nil && firsterr == nil {
 			firsterr = err
 		}
 	}
@@ -370,7 +376,10 @@ func nodeRestoreMetadata(node *data.Node, path string, warn func(msg string), xa
 		}
 	}
 
-	return firsterr
+	if len(warnings) == 0 {
+		return firsterr
+	}
+	return errors.Join(append([]error{firsterr}, warnings...)...)
 }
 
 func nodeRestoreTimestamps(node *data.Node, path string) error {
