@@ -34,11 +34,7 @@ import (
 // to a missing backend storage location or config file
 var ErrNoRepository = errors.New("repository does not exist")
 
-<<<<<<< HEAD
 const Version = "0.20.0+backotter.1"
-=======
-const Version = "0.19.1+backotter.5"
->>>>>>> 5253b20ac (backotter: 0.19.1+backotter.5: upstream's unreleased bugfixes)
 
 // TimeFormat is the format used for all timestamps printed by restic.
 const TimeFormat = "2006-01-02 15:04:05"
