@@ -1122,6 +1122,74 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 	filerestorer.Error = res.Error
 	filerestorer.Info = res.Info
 
+	// writeFile gives the file node at target its contents: cloned from a
+	// file restored elsewhere (--clone-from), or written by the file
+	// restorer, over those of its blobs that match already (matches).
+	writeFile := func(node *data.Node, target, location string, matches *fileState, sparse, unread bool) error {
+		res.opts.Progress.AddFile(node.Size)
+		if res.opts.DryRun {
+			action := restoreui.ActionFileUpdated
+			if matches == nil {
+				action = restoreui.ActionFileRestored
+			}
+			// immediately mark as completed
+			res.opts.Progress.AddProgress(location, action, node.Size, node.Size)
+			res.trackFile(location, false)
+			restoredFileCount++
+			return nil
+		}
+		// Whether the file goes into a new, empty file, which alone may
+		// be written sparse: a hole in an existing one would keep its old
+		// bytes.  The restorer replaces anything but a regular file.  A
+		// file whose contents weren't backed up goes into a new, empty
+		// one: the one there may have av_quarantined, which keeps it
+		// closed to the restore too.
+		var fresh bool
+		if unread {
+			err := fs.Remove(target)
+			fresh = err == nil || errors.Is(err, os.ErrNotExist)
+			if !fresh {
+				if err := res.sanitizeError(location, err); err != nil {
+					return err
+				}
+			}
+		} else {
+			fi, err := fs.Lstat(target)
+			fresh = errors.Is(err, os.ErrNotExist) || err == nil && !fi.Mode().IsRegular()
+			// BackOtter: under --exact, a file restored elsewhere with
+			// the same contents (--clone-from) is cloned, not written; a
+			// clone that fails leaves the file as it was, to be written.
+			if res.cloneFromSources(node, target, location) {
+				action := restoreui.ActionFileUpdated
+				if matches == nil {
+					action = restoreui.ActionFileRestored
+				}
+				res.opts.Progress.AddProgress(location, action, node.Size, node.Size)
+				res.trackFile(location, false)
+				restoredFileCount++
+				return nil
+			}
+		}
+		// Flags a file system only takes on an empty file (btrfs's
+		// no-copy-on-write) go on now, before the file restorer writes
+		// its data.
+		if flags, ok := res.nodeFileFlags(node, location); ok {
+			if err := fs.PrepareFileForFlags(target, flags); err != nil {
+				if err := res.sanitizeError(location, err); err != nil {
+					return err
+				}
+			}
+		}
+		// So do XFS's extent size hints.
+		if opts, ok := res.nodeXFSOptions(node, location); ok {
+			fs.PrepareFileForXFSOptions(target, opts)
+		}
+		filerestorer.addFile(location, node.Content, int64(node.Size), matches, sparse, fresh)
+		res.trackFile(location, false)
+		restoredFileCount++
+		return nil
+	}
+
 	debug.Log("first pass for %q", dst)
 
 	var buf []byte
@@ -1200,75 +1268,10 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 				unread := res.warnUnread(node, location)
 				if updateMetadataOnly {
 					res.metadataOnly(node, target, location, sparse)
-				} else {
-					res.opts.Progress.AddFile(node.Size)
-					// BackOtter: under --exact, a file restored elsewhere
-					// with the same contents (--clone-from) is cloned, not
-					// written; one whose clone failed after emptying it is
-					// written whole.
-					if !unread {
-						cloned, emptied := res.cloneFromSources(node, target, location)
-						if cloned {
-							action := restoreui.ActionFileUpdated
-							if matches == nil {
-								action = restoreui.ActionFileRestored
-							}
-							res.opts.Progress.AddProgress(location, action, node.Size, node.Size)
-							res.trackFile(location, false)
-							restoredFileCount++
-							return nil
-						}
-						if emptied {
-							matches = nil
-						}
-					}
-					if !res.opts.DryRun && unread {
-						// A file whose contents weren't backed up
-						// goes into a new, empty one: the one there
-						// may have av_quarantined, which keeps it
-						// closed to the restore too.
-						if err := fs.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
-							if err := res.sanitizeError(location, err); err != nil {
-								return err
-							}
-						}
-					}
-					if !res.opts.DryRun {
-						// Whether the file goes into a new, empty file,
-						// which alone may be written sparse: a hole in
-						// an existing one would keep its old bytes.  The
-						// restorer replaces anything but a regular file.
-						fi, err := fs.Lstat(target)
-						fresh := errors.Is(err, os.ErrNotExist) || err == nil && !fi.Mode().IsRegular()
-						// Flags a file system only takes on an empty
-						// file (btrfs's no-copy-on-write) go on now,
-						// before the file restorer writes its data.
-						if flags, ok := res.nodeFileFlags(node, location); ok {
-							if err := fs.PrepareFileForFlags(target, flags); err != nil {
-								if err := res.sanitizeError(location, err); err != nil {
-									return err
-								}
-							}
-						}
-						// So do XFS's extent size hints.
-						if opts, ok := res.nodeXFSOptions(node, location); ok {
-							fs.PrepareFileForXFSOptions(target, opts)
-						}
-						filerestorer.addFile(location, node.Content, int64(node.Size), matches, sparse, fresh)
-					} else {
-						action := ActionFileUpdated
-						if matches == nil {
-							action = ActionFileRestored
-						}
-						// immediately mark as completed
-						res.opts.Progress.AddProgress(location, action, node.Size, node.Size)
-					}
+					res.trackFile(location, true)
+					return nil
 				}
-				res.trackFile(location, updateMetadataOnly)
-				if !updateMetadataOnly {
-					restoredFileCount++
-				}
-				return nil
+				return writeFile(node, target, location, matches, sparse, unread)
 			})
 			return err
 		},

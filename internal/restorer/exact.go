@@ -23,7 +23,6 @@ import (
 
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/debug"
-	"github.com/restic/restic/internal/errors"
 	"github.com/restic/restic/internal/fs"
 	"github.com/restic/restic/internal/restic"
 )
@@ -198,27 +197,23 @@ func (res *Restorer) cloneOK(node *data.Node, location string) bool {
 
 // cloneFromSources clones the contents of the file node at target, which the
 // restore would write, from a file restored elsewhere that has them
-// (CloneSources), if any.  cloned tells whether it did; emptied whether a
-// clone that failed made or emptied target first, which then holds none of
-// what matched.
-func (res *Restorer) cloneFromSources(node *data.Node, target, location string) (cloned, emptied bool) {
+// (CloneSources), if any, and tells whether it did.  A clone that fails
+// leaves target as it was (fs.CloneFile), for the restore to write.
+func (res *Restorer) cloneFromSources(node *data.Node, target, location string) bool {
 	if !res.opts.Exact || res.opts.DryRun {
-		return false, false
+		return false
 	}
 	src, ok := res.CloneSources.Get(node.Content)
 	if !ok || !res.cloneOK(node, location) {
-		return false, false
+		return false
 	}
-	err := fs.CloneFile(src, target, int64(node.Size))
-	if err != nil {
-		var cerr *fs.CloneError
-		emptied = errors.As(err, &cerr) && cerr.Touched
-		debug.Log("%v not cloned from %v (emptied: %v): %v", target, src, emptied, err)
-		return false, emptied
+	if err := fs.CloneFile(src, target, int64(node.Size)); err != nil {
+		debug.Log("%v not cloned from %v: %v", target, src, err)
+		return false
 	}
 	res.clonedFiles++
 	res.clonedBytes += node.Size
-	return true, false
+	return true
 }
 
 // Cloned returns the number of files the restore cloned (--clone-from) and

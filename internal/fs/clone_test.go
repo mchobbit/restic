@@ -6,45 +6,67 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	rtest "github.com/restic/restic/internal/test"
+	"golang.org/x/sys/unix"
 )
 
-// cloneTouched tells whether err is a CloneFile error that touched dst.
-func cloneTouched(t *testing.T, err error) bool {
+// cloneTemps lists the entries of dir that look like CloneFile's temporary
+// files, but for those in keep.
+func cloneTemps(t *testing.T, dir string, keep ...string) []string {
 	t.Helper()
-	var cerr *CloneError
-	rtest.Assert(t, errors.As(err, &cerr), "not a CloneError: %v", err)
-	return cerr.Touched
+	entries, err := os.ReadDir(dir)
+	rtest.OK(t, err)
+	var temps []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".bko-exact-") && !slices.Contains(keep, e.Name()) {
+			temps = append(temps, e.Name())
+		}
+	}
+	return temps
 }
 
-// A file is never cloned onto itself, or onto another of its names:
-// opening the destination empties it, and with it the source, and a file
-// system that clones then clones nothing and succeeds (btrfs, XFS),
-// leaving an empty file.
+// assertFile checks that path holds data, and is still the file before was.
+func assertFile(t *testing.T, path, data string, before os.FileInfo, what string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	rtest.OK(t, err)
+	rtest.Equals(t, data, string(got), what)
+	fi, err := os.Lstat(path)
+	rtest.OK(t, err)
+	rtest.Assert(t, os.SameFile(before, fi), "%v: %v replaced", what, path)
+}
+
+// A file is never cloned onto itself, or onto another of its names.
 func TestCloneFileNeverOntoItsSource(t *testing.T) {
 	dir := rtest.TempDir(t)
 	f, g := filepath.Join(dir, "f"), filepath.Join(dir, "g")
 	rtest.OK(t, os.WriteFile(f, []byte("snapshot 12345"), 0o644))
 	rtest.OK(t, os.Link(f, g))
+	before, err := os.Lstat(f)
+	rtest.OK(t, err)
 	for _, dst := range []string{f, g} {
 		err := CloneFile(f, dst, 14)
 		rtest.Assert(t, err != nil, "%v: cloned onto its source", dst)
-		rtest.Assert(t, !cloneTouched(t, err), "%v: touched", dst)
-		data, err := os.ReadFile(f)
-		rtest.OK(t, err)
-		rtest.Equals(t, "snapshot 12345", string(data), dst)
+		assertFile(t, dst, "snapshot 12345", before, dst)
 	}
+	rtest.Equals(t, []string(nil), cloneTemps(t, dir))
 }
 
-// A source of another size, or none, leaves the destination as it was; so
-// does a destination with other names, which would all get the contents.
+// A source of another size, none, or one that isn't a regular file (a FIFO,
+// opened without waiting for a writer) leaves the destination as it was.
 func TestCloneFileUntouched(t *testing.T) {
 	dir := rtest.TempDir(t)
-	src, dst, other := filepath.Join(dir, "src"), filepath.Join(dir, "dst"), filepath.Join(dir, "other")
+	src, dst, fifo := filepath.Join(dir, "src"), filepath.Join(dir, "dst"), filepath.Join(dir, "fifo")
 	rtest.OK(t, os.WriteFile(src, []byte("source"), 0o644))
 	rtest.OK(t, os.WriteFile(dst, []byte("destination"), 0o644))
+	rtest.OK(t, unix.Mkfifo(fifo, 0o600))
+	before, err := os.Lstat(dst)
+	rtest.OK(t, err)
 
 	for _, test := range []struct {
 		name     string
@@ -54,20 +76,19 @@ func TestCloneFileUntouched(t *testing.T) {
 		{"wrong size", src, dst, 5},
 		{"no source", filepath.Join(dir, "missing"), dst, 6},
 		{"a directory", dir, dst, 6},
+		{"a FIFO", fifo, dst, 0},
 	} {
-		err := CloneFile(test.src, test.dst, test.size)
-		rtest.Assert(t, err != nil && !cloneTouched(t, err), "%v: %v", test.name, err)
-		data, err := os.ReadFile(dst)
-		rtest.OK(t, err)
-		rtest.Equals(t, "destination", string(data), test.name)
+		done := make(chan error, 1)
+		go func() { done <- CloneFile(test.src, test.dst, test.size) }()
+		select {
+		case err := <-done:
+			rtest.Assert(t, err != nil, "%v: cloned", test.name)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%v: CloneFile blocks", test.name)
+		}
+		assertFile(t, dst, "destination", before, test.name)
 	}
-
-	rtest.OK(t, os.Link(dst, other))
-	err := CloneFile(src, dst, 6)
-	rtest.Assert(t, err != nil && !cloneTouched(t, err), "other names: %v", err)
-	data, err := os.ReadFile(other)
-	rtest.OK(t, err)
-	rtest.Equals(t, "destination", string(data))
+	rtest.Equals(t, []string(nil), cloneTemps(t, dir))
 }
 
 // reflinksWork tells whether dir's file system clones files (FICLONE).
@@ -79,14 +100,51 @@ func reflinksWork(t *testing.T, dir string) bool {
 	return CloneFile(src, dst, 5) == nil
 }
 
+// A clone replaces the destination, whose other names keep the old file; a
+// clone that fails (no reflinks: tmpfs, ext4, any system but Linux) leaves
+// the destination as it was, contents and inode, for the restore to write
+// only what differs.  Either way no temporary file is left, and an entry
+// with the name of one is left alone.
+func TestCloneFileReplacesOrLeaves(t *testing.T) {
+	dir := rtest.TempDir(t)
+	src, dst, other := filepath.Join(dir, "src"), filepath.Join(dir, "dst"), filepath.Join(dir, "other")
+	decoy := filepath.Join(dir, ".bko-exact-dst")
+	rtest.OK(t, os.WriteFile(src, []byte("source"), 0o644))
+	rtest.OK(t, os.WriteFile(dst, []byte("destination"), 0o644))
+	rtest.OK(t, os.WriteFile(decoy, []byte("decoy"), 0o644))
+	rtest.OK(t, os.Link(dst, other))
+	before, err := os.Lstat(dst)
+	rtest.OK(t, err)
+	reflinks := reflinksWork(t, dir)
+
+	err = CloneFile(src, dst, 6)
+	if reflinks {
+		rtest.OK(t, err)
+		data, err := os.ReadFile(dst)
+		rtest.OK(t, err)
+		rtest.Equals(t, "source", string(data))
+	} else {
+		rtest.Assert(t, err != nil, "cloned without reflinks")
+		assertFile(t, dst, "destination", before, "no reflinks")
+	}
+	assertFile(t, other, "destination", before, "the other name")
+	data, err := os.ReadFile(decoy)
+	rtest.OK(t, err)
+	rtest.Equals(t, "decoy", string(data), "an entry named as a temporary file")
+	rtest.Equals(t, []string(nil), cloneTemps(t, dir, filepath.Base(decoy)))
+}
+
 // A file with other names gets a name of its own: a clone of it where the
 // file system clones, else nothing (removed).  The other names keep the old
-// file, contents and all.
+// file, contents and all.  An entry with the name of a temporary file (the
+// fixed .bko-exact-NAME of 0.19.1+backotter.7) is left alone.
 func TestBreakHardLink(t *testing.T) {
 	dir := rtest.TempDir(t)
 	f, g := filepath.Join(dir, "f"), filepath.Join(dir, "g")
+	decoy := filepath.Join(dir, ".bko-exact-f")
 	rtest.OK(t, os.WriteFile(f, []byte("shared"), 0o640))
 	rtest.OK(t, os.Link(f, g))
+	rtest.OK(t, os.WriteFile(decoy, []byte("decoy, longer than f"), 0o644))
 
 	cloned, err := BreakHardLink(f)
 	rtest.OK(t, err)
@@ -97,6 +155,10 @@ func TestBreakHardLink(t *testing.T) {
 	data, err := os.ReadFile(g)
 	rtest.OK(t, err)
 	rtest.Equals(t, "shared", string(data))
+	data, err = os.ReadFile(decoy)
+	rtest.OK(t, err)
+	rtest.Equals(t, "decoy, longer than f", string(data), "an entry named as a temporary file")
+	rtest.Equals(t, []string(nil), cloneTemps(t, dir, filepath.Base(decoy)))
 
 	fi, err := os.Lstat(f)
 	if !cloned {
@@ -108,6 +170,17 @@ func TestBreakHardLink(t *testing.T) {
 	data, err = os.ReadFile(f)
 	rtest.OK(t, err)
 	rtest.Equals(t, "shared", string(data))
-	_, err = os.Lstat(filepath.Join(dir, ".bko-exact-f"))
-	rtest.Assert(t, errors.Is(err, os.ErrNotExist), "temporary file left: %v", err)
+}
+
+// A file whose name is as long as a name can be breaks too: the temporary
+// file's name doesn't grow with it.
+func TestBreakHardLinkLongName(t *testing.T) {
+	dir := rtest.TempDir(t)
+	f, g := filepath.Join(dir, strings.Repeat("n", 255)), filepath.Join(dir, "g")
+	rtest.OK(t, os.WriteFile(f, []byte("shared"), 0o640))
+	rtest.OK(t, os.Link(f, g))
+	cloned, err := BreakHardLink(f)
+	rtest.OK(t, err)
+	rtest.Equals(t, reflinksWork(t, dir), cloned)
+	rtest.Equals(t, []string(nil), cloneTemps(t, dir))
 }

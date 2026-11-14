@@ -5,95 +5,110 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/restic/restic/internal/debug"
 	"github.com/restic/restic/internal/errors"
 )
 
-// CloneError is CloneFile's error.  Touched tells whether the destination
-// was made or emptied before the clone failed: if not, it is as it was.
-type CloneError struct {
-	Touched bool
-	Err     error
-}
+// errCloneUnsupported is CloneFile's error where cloneSupported is false.
+var errCloneUnsupported = errors.New("reflinks not supported on this system")
 
-func (e *CloneError) Error() string {
-	return e.Err.Error()
-}
+// cloneTempPattern is the pattern of the temporary files clones are made in
+// (os.CreateTemp): a name no entry has when it is made, short enough for
+// any directory, whatever the name of the file cloned.
+const cloneTempPattern = ".bko-exact-*"
 
-func (e *CloneError) Unwrap() error {
-	return e.Err
-}
-
-// CloneFile gives the regular file dst (made, or emptied) the whole contents
-// of the regular file src, sharing its extents (Linux's FICLONE), where the
-// file system can: restore --clone-from, and --exact breaking a hard link.
-// src must hold size bytes.  dst is touched only once src is open and that
-// size, and when it isn't src itself (by another name too): emptying it
-// would empty src, and a file system that clones then clones nothing and
-// succeeds (btrfs, XFS), leaving an empty file.  Nor is a dst with other
-// names touched, which would all get the contents.  Its metadata is a new
-// file's; the restorer sets it after.  The error is a *CloneError.  As in
-// rustic-bko (exact::clone_file).
+// CloneFile gives dst, a regular file or none, the whole contents of the
+// regular file src, sharing its extents (Linux's FICLONE), where the file
+// system can: restore --clone-from.  src must hold size bytes, and not be
+// dst itself (by another name either).  The clone is made in a new
+// temporary file in dst's directory and renamed over dst (cloneOver), so
+// that a clone that fails leaves dst as it was, contents, inode and all;
+// where the system can't clone at all, nothing is touched.  A dst with
+// other names loses that name only: they keep the old file.  The clone's
+// metadata is a new file's; the restorer sets it after.  As in rustic-bko
+// (exact::clone_file).
 func CloneFile(src, dst string, size int64) error {
-	untouched := func(err error) error { return &CloneError{Err: err} }
-	s, err := OpenFile(src, O_RDONLY|O_NOFOLLOW, 0)
+	if !cloneSupported {
+		return &os.PathError{Op: "clone", Path: dst, Err: errCloneUnsupported}
+	}
+	s, sfi, err := openRegular(src)
 	if err != nil {
-		return untouched(err)
+		return err
 	}
 	defer func() { _ = s.Close() }()
-	sfi, err := s.Stat()
-	if err != nil {
-		return untouched(err)
+	if sfi.Size() != size {
+		return fmt.Errorf("%v isn't a regular file of %d bytes", src, size)
 	}
-	if !sfi.Mode().IsRegular() || sfi.Size() != size {
-		return untouched(fmt.Errorf("%v isn't a regular file of %d bytes", src, size))
+	if dfi, err := Lstat(dst); err == nil && os.SameFile(sfi, dfi) {
+		return fmt.Errorf("%v is %v itself", src, dst)
 	}
-	if dfi, err := Lstat(dst); err == nil {
-		if os.SameFile(sfi, dfi) {
-			return untouched(fmt.Errorf("%v is %v itself", src, dst))
-		}
-		if dfi.Mode().IsRegular() && ExtendedStat(dfi).Links > 1 {
-			return untouched(fmt.Errorf("%v has other names", dst))
-		}
-	}
-	d, err := OpenFile(dst, O_CREATE|O_WRONLY|O_TRUNC|O_NOFOLLOW, 0o600)
-	if err != nil {
-		return untouched(err)
-	}
-	err = cloneContents(d, s)
-	err = errors.Join(err, d.Close())
-	if err != nil {
-		return &CloneError{Touched: true, Err: err}
-	}
-	return nil
+	return cloneOver(s, dst)
 }
 
 // BreakHardLink gives the existing regular file path, which has other names,
 // a file of its own, so that no write to it reaches them: a clone of it
-// (CloneFile to a temporary file in the same directory, renamed over it),
+// (cloneOver: a temporary file in the same directory, renamed over it),
 // which writes nothing and keeps sharing its extents, or, where the file
 // system can't clone, nothing: path is removed, for the restore to write
 // whole.  The other names keep the old file.  It tells whether path is a
 // clone.  The clone's metadata is a new file's; the restorer sets the
 // node's after.  As in rustic-bko (exact::break_link).
 func BreakHardLink(path string) (cloned bool, err error) {
-	tmp := filepath.Join(filepath.Dir(path), ".bko-exact-"+filepath.Base(path))
-	err = func() error {
-		fi, err := Lstat(path)
+	if cloneSupported {
+		err := func() error {
+			f, _, err := openRegular(path)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = f.Close() }()
+			return cloneOver(f, path)
+		}()
+		if err == nil {
+			return true, nil
+		}
+		debug.Log("%v not cloned, to be removed: %v", path, err)
+	}
+	return false, Remove(path)
+}
+
+// openRegular opens the regular file at path for reading, following no
+// symbolic link and not waiting on a FIFO (O_NONBLOCK, BackOtter's rule
+// S11), and checks with fstat that it is one.  O_NONBLOCK stays set: the
+// file is only cloned from, never read.
+func openRegular(path string) (*os.File, os.FileInfo, error) {
+	f, err := OpenFile(path, O_RDONLY|O_NOFOLLOW|O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && !fi.Mode().IsRegular() {
+		err = fmt.Errorf("%v isn't a regular file", path)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, fi, nil
+}
+
+// cloneOver clones src into a new temporary file in dst's directory, made
+// with O_EXCL (os.CreateTemp, which tries other names while one is taken),
+// and renames it over dst.  Whatever fails, the temporary file, which
+// nothing else made, is removed, and dst is as it was.
+func cloneOver(src *os.File, dst string) (err error) {
+	tmp, err := os.CreateTemp(fixpath(filepath.Dir(dst)), cloneTempPattern)
+	if err != nil {
+		return err
+	}
+	defer func() {
 		if err != nil {
-			return err
+			err = errors.Join(err, os.Remove(tmp.Name()))
 		}
-		// CloneFile refuses a destination with other names, not a source.
-		if err := CloneFile(path, tmp, fi.Size()); err != nil {
-			return err
-		}
-		return os.Rename(fixpath(tmp), fixpath(path))
 	}()
-	if err == nil {
-		return true, nil
+	err = cloneContents(tmp, src)
+	err = errors.Join(err, tmp.Close())
+	if err != nil {
+		return err
 	}
-	_ = Remove(tmp)
-	if err := Remove(path); err != nil {
-		return false, err
-	}
-	return false, nil
+	return os.Rename(tmp.Name(), fixpath(dst))
 }

@@ -2,14 +2,12 @@
 
 package fs
 
-import (
-	"os"
+import "os"
 
-	"github.com/restic/restic/internal/errors"
-)
-
-// errCloneUnsupported is cloneContents' error where reflinks aren't used.
-var errCloneUnsupported = errors.New("reflinks not supported on this system")
+// cloneSupported tells whether cloneContents can clone at all here: only
+// Linux's FICLONE is used, so CloneFile fails before touching anything,
+// and BreakHardLink removes the name.
+const cloneSupported = false
 
 // cloneContents fails: only Linux's FICLONE is used.
 func cloneContents(dst, _ *os.File) error {

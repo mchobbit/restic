@@ -3,7 +3,9 @@
 package restorer
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -167,4 +169,98 @@ func TestRestoreExactSymlinks(t *testing.T) {
 	link, err := os.Readlink(filepath.Join(dst, "other"))
 	rtest.OK(t, err)
 	rtest.Equals(t, "u", link)
+}
+
+// Under --exact an entry of the snapshot named as the temporary file a
+// broken hard link was cloned into in 0.19.1+backotter.7 (.bko-exact-NAME)
+// is no such file: it is restored, contents and all.
+func TestRestoreExactTempNameCollision(t *testing.T) {
+	tmp := rtest.TempDir(t)
+	src := filepath.Join(tmp, "src")
+	rtest.OK(t, os.MkdirAll(src, 0o755))
+	big := make([]byte, 4<<20)
+	_, err := rand.Read(big)
+	rtest.OK(t, err)
+	rtest.OK(t, os.WriteFile(filepath.Join(src, ".bko-exact-foo"), big, 0o644))
+	rtest.OK(t, os.WriteFile(filepath.Join(src, "foo"), []byte("foo"), 0o644))
+	repo := repository.TestRepository(t)
+	sn, node := exactBackup(t, repo, src)
+
+	dst := filepath.Join(tmp, "dst")
+	res := NewRestorer(repo, sn, Options{})
+	res.TargetNode = node
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err = res.RestoreTo(ctx, dst)
+	rtest.OK(t, err)
+	// since then, its last byte changed, and foo is linked to a file
+	// outside the target
+	f, err := os.OpenFile(filepath.Join(dst, ".bko-exact-foo"), os.O_WRONLY, 0)
+	rtest.OK(t, err)
+	_, err = f.WriteAt([]byte{^big[len(big)-1]}, int64(len(big)-1))
+	rtest.OK(t, err)
+	rtest.OK(t, f.Close())
+	outside := filepath.Join(tmp, "outside")
+	rtest.OK(t, os.Remove(filepath.Join(dst, "foo")))
+	rtest.OK(t, os.WriteFile(outside, []byte("foo"), 0o644))
+	rtest.OK(t, os.Link(outside, filepath.Join(dst, "foo")))
+
+	res = NewRestorer(repo, sn, Options{Exact: true})
+	res.TargetNode = node
+	exactRestoreWith(t, res, dst)
+	got, err := os.ReadFile(filepath.Join(dst, ".bko-exact-foo"))
+	rtest.OK(t, err)
+	rtest.Assert(t, bytes.Equal(big, got), ".bko-exact-foo restored wrong")
+	fi, err := os.Lstat(outside)
+	rtest.OK(t, err)
+	rtest.Equals(t, uint64(1), fs.ExtendedStat(fi).Links, "the outside name's links")
+	entries, err := os.ReadDir(dst)
+	rtest.OK(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	rtest.Equals(t, []string{".bko-exact-foo", "foo"}, names, "a temporary file left")
+}
+
+// A file --clone-from can't clone (no reflinks, or none on this system) is
+// written sparse when it is new: the clone that failed made nothing first.
+func TestRestoreExactCloneFailsSparse(t *testing.T) {
+	parts := []string{"start", string(make([]byte, 4<<20)), "end"}
+	size := int64(len(strings.Join(parts, "")))
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{
+		"live": Dir{Nodes: map[string]Node{"f": File{DataParts: parts}}},
+		"snap": Dir{Nodes: map[string]Node{"f": File{DataParts: parts}}},
+	}}, noopGetGenericAttributes)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	top := rtest.TempDir(t)
+	_, err := NewRestorer(repo, sn, Options{Sparse: true}).RestoreTo(ctx, top)
+	rtest.OK(t, err)
+	live := filepath.Join(top, "live")
+	probe := filepath.Join(top, "probe")
+	reflinks := fs.CloneFile(filepath.Join(live, "f"), probe, size) == nil
+	_ = os.Remove(probe)
+
+	liveTree, err := data.FindTreeDirectory(ctx, repo, sn.Tree, "/live")
+	rtest.OK(t, err)
+	snapTree, err := data.FindTreeDirectory(ctx, repo, sn.Tree, "/snap")
+	rtest.OK(t, err)
+	dst := filepath.Join(rtest.TempDir(t), "snap")
+	sources, err := NewCloneSources(ctx, repo, *liveTree, live, dst)
+	rtest.OK(t, err)
+	snapSn := *sn
+	snapSn.Tree = snapTree
+	res := NewRestorer(repo, &snapSn, Options{Exact: true, Sparse: true})
+	res.CloneSources = sources
+	exactRestoreWith(t, res, dst)
+	files, _ := res.Cloned()
+	if reflinks {
+		rtest.Equals(t, uint64(1), files, "files cloned")
+		return
+	}
+	rtest.Equals(t, uint64(0), files, "files cloned without reflinks")
+	got := getBlockCount(t, filepath.Join(dst, "f")) * 512
+	rtest.Assert(t, got < size/2, "not written sparse: %d bytes of blocks for %d", got, size)
 }
