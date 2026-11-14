@@ -36,6 +36,9 @@ func TestRestoreExactBtrfs(t *testing.T) {
 	t.Run("TempNameCollision", TestRestoreExactTempNameCollision)
 	t.Run("CloneFailsSparse", TestRestoreExactCloneFailsSparse)
 	t.Run("Label", TestRestoreExactLabel)
+	t.Run("OutsideNameKeepsFlags", TestRestoreExactOutsideNameKeepsFlags)
+	t.Run("DeleteKeepsFlagged", TestRestoreExactDeleteKeepsFlagged)
+	t.Run("KeptImmutable", TestRestoreExactKeptImmutable)
 }
 
 // Under --exact an SELinux label the node hasn't got is removed (a btrfs

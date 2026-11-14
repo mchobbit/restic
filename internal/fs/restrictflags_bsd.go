@@ -19,9 +19,10 @@ import (
 // gives the file its node's.  Nothing there, or no such flags, is nothing
 // to do.  A failure (a securelevel above 0, not root) is only logged: what
 // the restorer does next to the file fails and says why.  It returns
-// putBack, which sets the flags it cleared again, for a restore that leaves
-// the file as it was after all (a hard link it couldn't break).  As in
-// rustic-bko.
+// putBack, which sets the flags it cleared again on what is at path then,
+// for a restore that leaves the file as it was after all; for one that
+// removes the name, ClearRestrictingFlagsHeld puts them back on the file
+// itself.  As in rustic-bko.
 func ClearRestrictingFlags(path string) (putBack func() error) {
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {
@@ -58,4 +59,64 @@ func setFlagsOf(path string, symlink bool, flags uint32) error {
 		return &os.PathError{Op: "chflags", Path: path, Err: err}
 	}
 	return nil
+}
+
+// clearRestrictingFlagsHeld is ClearRestrictingFlagsHeld: the regular file
+// or directory at path is opened, and its flags cleared and set again with
+// fchflags(2) through the descriptor.  A symbolic link, which can't be
+// opened, or a file that can't be (not root, mode 0), is cleared by path
+// (ClearRestrictingFlags).
+func clearRestrictingFlagsHeld(path string) (putBack func() error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return ClearRestrictingFlags(path) // which logs what isn't ENOENT
+	}
+	if uint32(st.Flags)&restrictingFlags == 0 {
+		return noPutBack
+	}
+	if typ := st.Mode & unix.S_IFMT; typ != unix.S_IFREG && typ != unix.S_IFDIR {
+		return ClearRestrictingFlags(path)
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		debug.Log("%v not held for its restricting flags: %v", path, err)
+		return ClearRestrictingFlags(path)
+	}
+	held := false
+	defer func() {
+		if !held {
+			_ = unix.Close(fd)
+		}
+	}()
+	if err := unix.Fstat(fd, &st); err != nil {
+		debug.Log("%v not held for its restricting flags: %v", path, err)
+		return ClearRestrictingFlags(path)
+	}
+	if typ := st.Mode & unix.S_IFMT; typ != unix.S_IFREG && typ != unix.S_IFDIR {
+		return ClearRestrictingFlags(path) // replaced since
+	}
+	flags := uint32(st.Flags)
+	cleared := flags & restrictingFlags
+	if cleared == 0 {
+		return noPutBack
+	}
+	if err := unix.Fchflags(fd, int(flags&^restrictingFlags)); err != nil {
+		debug.Log("restricting flags of %v not cleared: %v", path, err)
+		return noPutBack
+	}
+	held = true
+	return func() error {
+		defer func() { _ = unix.Close(fd) }()
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return &os.PathError{Op: "fstat", Path: path, Err: err}
+		}
+		if st.Nlink == 0 {
+			return nil // no name is left to keep them
+		}
+		if err := unix.Fchflags(fd, int(uint32(st.Flags)|cleared)); err != nil {
+			return &os.PathError{Op: "fchflags", Path: path, Err: err}
+		}
+		return nil
+	}
 }

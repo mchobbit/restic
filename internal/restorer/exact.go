@@ -187,21 +187,31 @@ func sharedFile(target string) bool {
 // other names, a name of its own (fs.BreakHardLink), so that no write or
 // metadata change of the restore reaches them; the second pass makes the
 // hard links the snapshot has.  Its restricting flags come off first, where
-// the node says what they are, for the rename or removal.  It tells whether
-// target is gone (removed where the file system can't clone), to be written
-// whole.  After an error target is still shared, and gets the restricting
-// flags it had back, which are its other names' too: the restore leaves it
-// alone (markUnbroken).
-func (res *Restorer) breakLinkForExact(node *data.Node, target string) (removed bool, err error) {
-	putBack := res.clearRestrictingFlags(node, target)
+// the node says what they are, for the rename or removal, and go back on
+// the file it was after, which its other names still are, through a
+// descriptor held open (clearRestrictingFlagsHeld): they keep them, and
+// target, a new file now, gets its node's in the late pass.  That they
+// can't be put back is an error for location, reported (sanitizeError).
+// It tells whether target is gone (removed where the file system can't
+// clone), to be written whole.  After an error target is still shared, with
+// the restricting flags it had: the restore leaves it alone (markUnbroken).
+func (res *Restorer) breakLinkForExact(node *data.Node, target, location string) (removed bool, err error) {
+	res.changeDir(filepath.Dir(target))
+	putBack := res.clearRestrictingFlagsHeld(node, target)
 	cloned, err := breakHardLink(target)
+	perr := putBack()
 	if err != nil {
-		if perr := putBack(); perr != nil {
+		if perr != nil {
 			err = errors.Join(err, fmt.Errorf("its restricting flags not set back: %w", perr))
 		}
 		return false, fmt.Errorf("left as it is, its hard link not broken: %w", err)
 	}
 	debug.Log("hard link of %v broken, cloned: %v", target, cloned)
+	if perr != nil {
+		if err := res.sanitizeError(location, fmt.Errorf("restricting flags not put back on its other names: %w", perr)); err != nil {
+			return !cloned, err
+		}
+	}
 	return !cloned, nil
 }
 
@@ -283,6 +293,7 @@ func (res *Restorer) cloneFromSources(node *data.Node, target, location string) 
 	if !ok || !res.cloneOK(node, location) {
 		return false
 	}
+	res.changeDir(filepath.Dir(target))
 	if err := fs.CloneFile(src, target, int64(node.Size)); err != nil {
 		debug.Log("%v not cloned from %v: %v", target, src, err)
 		var left *fs.TempFileLeftError

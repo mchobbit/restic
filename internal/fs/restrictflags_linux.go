@@ -19,8 +19,10 @@ import (
 // Symlinks and special files have no flags; nothing there, or no such
 // flags, is nothing to do.  A failure (not root) is only logged: what the
 // restorer does next to the file fails and says why.  It returns putBack,
-// which sets the flags it cleared again, for a restore that leaves the file
-// as it was after all (a hard link it couldn't break).  As in rustic-bko.
+// which sets the flags it cleared again on what is at path then, for a
+// restore that leaves the file as it was after all; for one that removes
+// the name, ClearRestrictingFlagsHeld puts them back on the file itself.
+// As in rustic-bko.
 func ClearRestrictingFlags(path string) (putBack func() error) {
 	typ, cleared, err := clearRestrictingFlags(path)
 	if err != nil {
@@ -35,12 +37,56 @@ func ClearRestrictingFlags(path string) (putBack func() error) {
 // clearRestrictingFlags is ClearRestrictingFlags, returning the type of
 // what is at path and the flags it cleared.
 func clearRestrictingFlags(path string) (data.NodeType, uint32, error) {
+	fd, typ, err := openRestricting(path)
+	if fd < 0 {
+		return typ, 0, err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	cleared, err := clearRestrictingWith(path, fdRestrictingFlagOps(fd))
+	return typ, cleared, err
+}
+
+// clearRestrictingFlagsHeld is ClearRestrictingFlagsHeld: the descriptor
+// clearRestrictingFlags opens for the flags stays open, for putBack.
+func clearRestrictingFlagsHeld(path string) (putBack func() error) {
+	fd, _, err := openRestricting(path)
+	if fd < 0 {
+		if err != nil {
+			debug.Log("restricting flags of %v not cleared: %v", path, err)
+		}
+		return noPutBack
+	}
+	cleared, err := clearRestrictingWith(path, fdRestrictingFlagOps(fd))
+	if err != nil {
+		debug.Log("restricting flags of %v not cleared: %v", path, err)
+	}
+	if cleared == 0 {
+		_ = unix.Close(fd)
+		return noPutBack
+	}
+	return func() error {
+		defer func() { _ = unix.Close(fd) }()
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return &os.PathError{Op: "fstat", Path: path, Err: err}
+		}
+		if st.Nlink == 0 {
+			return nil // no name is left to keep them
+		}
+		return putBackRestrictingWith(path, fdRestrictingFlagOps(fd), cleared)
+	}
+}
+
+// openRestricting opens the regular file or directory at path for its flags
+// (openForFlags), and returns its type.  Nothing there, or another type of
+// file, which has no flags, is -1 and no error.
+func openRestricting(path string) (int, data.NodeType, error) {
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return "", 0, nil
+			return -1, "", nil
 		}
-		return "", 0, err
+		return -1, "", err
 	}
 	var typ data.NodeType
 	switch st.Mode & unix.S_IFMT {
@@ -49,15 +95,13 @@ func clearRestrictingFlags(path string) (data.NodeType, uint32, error) {
 	case unix.S_IFDIR:
 		typ = data.NodeTypeDir
 	default:
-		return "", 0, nil
+		return -1, "", nil
 	}
 	fd, err := openForFlags(path, typ, nil)
 	if err != nil {
-		return typ, 0, err
+		return -1, typ, err
 	}
-	defer func() { _ = unix.Close(fd) }()
-	cleared, err := clearRestrictingWith(path, fdRestrictingFlagOps(fd))
-	return typ, cleared, err
+	return fd, typ, nil
 }
 
 // putBackRestrictingFlags sets the restricting flags cleared, which

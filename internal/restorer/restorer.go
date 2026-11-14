@@ -45,6 +45,11 @@ type Restorer struct {
 	// none.  The late pass takes each it sets the options of; the rest get
 	// theirs back as they were (putBackClearedXFS).
 	clearedXFS map[string]data.XFSOptions
+	// untouchedDirs are the directories, by target, with their nodes, that
+	// were there already and that the restore hasn't changed yet: they
+	// keep their restricting flags and XFS options until it does
+	// (changeDir).
+	untouchedDirs map[string]*data.Node
 	// warned are the warnings given once per restore, by key, with the
 	// number of times each came up; see warnAbout.
 	warnedMu sync.Mutex
@@ -375,12 +380,12 @@ func (res *Restorer) restoreNodeTo(node *data.Node, target, location string) err
 	// symbolic link to the same target) stays, and so stays shared; it loses
 	// its restricting flags only if its metadata differs
 	// (restoreNodeMetadataTo).  Anything else in the way loses those that
-	// refuse its removal first, where the node says what they are
-	// (clearRestrictingFlags); the late flags pass sets the node's.
+	// refuse its removal first, where the node says what they are, which
+	// its other names get back (removeInTheWay); the late flags pass sets
+	// the node's.
 	if !res.opts.DryRun && !res.keptSpecial(node, target) {
 		debug.Log("restoreNode %v %v %v", node.Name, target, location)
-		res.clearRestrictingFlags(node, target)
-		if err := fs.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := res.removeInTheWay(node, target, location); err != nil {
 			return errors.Wrap(err, "RemoveNode")
 		}
 
@@ -463,19 +468,89 @@ func (res *Restorer) nodeFlagsKnown(node *data.Node) bool {
 }
 
 // clearRestrictingFlags clears the flags of the file at target, which the
-// restore is about to rewrite, replace, put entries in or give metadata
-// to, that would refuse that (fs.ClearRestrictingFlags), but only where the
-// restore knows node's flags (nodeFlagsKnown), so that the late flags pass
-// gives the file those it should have.  Otherwise the file keeps its
-// flags, and what the restore does next fails as in stock restic, with
-// the error.  Never for what --delete removes.  It returns putBack, which
-// sets those it cleared again, for a file the restore leaves as it was
-// after all.
-func (res *Restorer) clearRestrictingFlags(node *data.Node, target string) (putBack func() error) {
+// restore is about to rewrite, put entries in or give metadata to, that
+// would refuse that (fs.ClearRestrictingFlags), but only where the restore
+// knows node's flags (nodeFlagsKnown), so that the late flags pass gives
+// the file those it should have.  Otherwise the file keeps its flags, and
+// what the restore does next fails as in stock restic, with the error.
+// Never for what --delete removes.  What the restore removes the name of
+// goes through clearRestrictingFlagsHeld.
+func (res *Restorer) clearRestrictingFlags(node *data.Node, target string) {
+	if node != nil && res.nodeFlagsKnown(node) {
+		fs.ClearRestrictingFlags(target)
+	}
+}
+
+// clearRestrictingFlagsHeld is clearRestrictingFlags for what the restore
+// is about to remove the name of, or rename another file over (replace it,
+// link over it, break its hard link): putBack, once that is done or has
+// failed, sets the flags it cleared again on the file it was, through a
+// descriptor held open since (fs.ClearRestrictingFlagsHeld), so that the
+// file's other names, outside the target too, keep them.  It must be
+// called.
+func (res *Restorer) clearRestrictingFlagsHeld(node *data.Node, target string) (putBack func() error) {
 	if node == nil || !res.nodeFlagsKnown(node) {
 		return func() error { return nil }
 	}
-	return fs.ClearRestrictingFlags(target)
+	return fs.ClearRestrictingFlagsHeld(target)
+}
+
+// removeInTheWay removes what is at target, in the way of node, which the
+// restore replaces: it loses the restricting flags that would refuse that
+// first, where node says what they are, and a file with other names gets
+// them back once this name is gone (clearRestrictingFlagsHeld).  That they
+// can't be put back is an error for location, reported (sanitizeError);
+// the restore goes on.  Nothing there is nothing to do.
+func (res *Restorer) removeInTheWay(node *data.Node, target, location string) error {
+	res.changeDir(filepath.Dir(target))
+	putBack := res.clearRestrictingFlagsHeld(node, target)
+	err := fs.Remove(target)
+	if perr := putBack(); perr != nil {
+		perr = fmt.Errorf("restricting flags not put back on its other names: %w", perr)
+		if err != nil {
+			return errors.Join(err, perr)
+		}
+		if err := res.sanitizeError(location, perr); err != nil {
+			return err
+		}
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// noteUntouchedDir notes that the directory at target, with node node (nil
+// for the target itself when it keeps its own metadata), was there already:
+// it keeps its restricting flags and XFS options until the restore changes
+// it (changeDir), or gives it its metadata.
+func (res *Restorer) noteUntouchedDir(target string, node *data.Node) {
+	if res.opts.DryRun {
+		return
+	}
+	if res.untouchedDirs == nil {
+		res.untouchedDirs = make(map[string]*data.Node)
+	}
+	res.untouchedDirs[target] = node
+}
+
+// changeDir readies the directory at dir, which the restore is about to
+// create, remove or rename an entry in, if it was there already and hasn't
+// been changed yet (noteUntouchedDir): it loses the restricting flags that
+// would refuse that, where its node says what they are
+// (clearRestrictingFlags), and its XFS options, so that the entries the
+// restore makes in it inherit none of them (clearXFSOptions); the late
+// pass gives it its node's.  A directory the restore leaves unchanged, and
+// whose metadata already match under --exact, keeps them, and its inode
+// its change time.
+func (res *Restorer) changeDir(dir string) {
+	node, ok := res.untouchedDirs[dir]
+	if !ok {
+		return
+	}
+	delete(res.untouchedDirs, dir)
+	res.clearRestrictingFlags(node, dir)
+	res.clearXFSOptions(dir)
 }
 
 // metadataOnly is a regular file whose contents are right already: the
@@ -779,8 +854,7 @@ func (res *Restorer) restoreFileFlags() error {
 
 func (res *Restorer) restoreHardlinkAt(node *data.Node, target, path, location string) error {
 	if !res.opts.DryRun {
-		res.clearRestrictingFlags(node, path)
-		if err := fs.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := res.removeInTheWay(node, path, location); err != nil {
 			return errors.Wrap(err, "RemoveCreateHardlink")
 		}
 		err := fs.Link(target, path)
@@ -830,38 +904,53 @@ var prepareDirForOptions = fs.PrepareDirForOptions
 // also gives the directory then its options and project ID, which bcachefs
 // passes only to entries created after them (fs.PrepareDirForOptions).
 // A directory that was there loses its XFS options until the late pass,
-// so that the entries the restore makes in it inherit none of them (as in
-// one it creates, which gets them last): realtime inheritance would make
-// its new regular files realtime, on an XFS with a realtime device, for
-// good once they have data.
-func (res *Restorer) ensureDirWithFlags(target string, node *data.Node, flags uint32) error {
+// once the restore is about to make an entry in it (changeDir), so that
+// the entries it makes inherit none of them (as in one it creates, which
+// gets them last): realtime inheritance would make its new regular files
+// realtime, on an XFS with a realtime device, for good once they have
+// data.  location is target's in the snapshot, for errors.
+func (res *Restorer) ensureDirWithFlags(target, location string, node *data.Node, flags uint32) error {
 	if res.opts.DryRun {
 		return nil
 	}
-	// BackOtter: what the restore finds in its way loses the flags that
-	// would refuse its getting entries, metadata or being replaced, where
-	// the node says what they are (clearRestrictingFlags); the late flags
-	// pass sets the node's.
-	res.clearRestrictingFlags(node, target)
-	// Linux is the only system with either (fs.PrepareDirForOptions).
-	if !fs.HasDirFlagsBeforeEntries() {
-		return res.ensureDir(target)
-	}
+	// BackOtter: a directory that was there keeps its restricting flags
+	// and XFS options until the restore changes it (changeDir), or gives
+	// it its metadata.  Anything else in the way loses the flags that
+	// would refuse its removal, where the node says what they are, which
+	// its other names get back (removeInTheWay); the late flags pass sets
+	// the node's.
 	fi, err := fs.Lstat(target)
 	created := errors.Is(err, os.ErrNotExist) || err == nil && !fi.IsDir()
+	if err == nil && !fi.IsDir() {
+		if err := res.removeInTheWay(node, target, location); err != nil {
+			return fmt.Errorf("failed to remove stale item: %w", err)
+		}
+	}
+	if created {
+		res.changeDir(filepath.Dir(target))
+	}
 	if err := res.ensureDir(target); err != nil {
 		return err
 	}
 	if !created {
-		res.clearXFSOptions(target)
+		res.noteUntouchedDir(target, node)
+	}
+	// Linux is the only system with either (fs.PrepareDirForOptions).
+	if !fs.HasDirFlagsBeforeEntries() {
+		return nil
+	}
+	if !created {
 		empty, err := fs.IsEmptyDir(target)
 		if err != nil {
 			debug.Log("not preparing %v for its flags: %v", target, err)
 			return nil
 		}
-		if !empty {
+		// One whose metadata already match (--exact) has its flags
+		// and options already.
+		if !empty || res.opts.Exact && res.metadataMatches(node, target) {
 			return nil
 		}
+		res.changeDir(target)
 	}
 	// A node without flags in a snapshot not from BackOtter says nothing
 	// about casefolding: the directory keeps what it inherited, as in stock
@@ -934,7 +1023,7 @@ func (res *Restorer) ensureParents() error {
 			continue
 		}
 		flags, _ := res.nodeFileFlags(p.node, p.location)
-		if err := res.ensureDirWithFlags(p.target, p.node, flags); err != nil {
+		if err := res.ensureDirWithFlags(p.target, p.location, p.node, flags); err != nil {
 			return err
 		}
 		p.done = true
@@ -1160,26 +1249,41 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 		// BackOtter: a file in the way loses the flags that would refuse
 		// its being rewritten, replaced or given its metadata (immutable,
 		// append-only, undeletable), where its node says what they are, as
-		// in rustic-bko; the late flags pass sets the node's.
-		res.clearRestrictingFlags(node, target)
+		// in rustic-bko; the late flags pass sets the node's.  One whose
+		// name goes gives its other names theirs back (removeInTheWay).
+		//
 		// Whether the file goes into a new, empty file, which alone may
 		// be written sparse: a hole in an existing one would keep its old
 		// bytes.  The restorer replaces anything but a regular file.  A
 		// file whose contents weren't backed up goes into a new, empty
 		// one: the one there may have av_quarantined, which keeps it
-		// closed to the restore too.
+		// closed to the restore too.  So does one with other names, which
+		// the file restorer would replace (createFile), keeping none of
+		// its blobs (verifyFile): it is removed here, so that its other
+		// names, outside the target too, keep its restricting flags.
 		var fresh bool
-		if unread {
-			err := fs.Remove(target)
-			fresh = err == nil || errors.Is(err, os.ErrNotExist)
+		fi, err := fs.Lstat(target)
+		linked := err == nil && fi.Mode().IsRegular() && fs.ExtendedStat(fi).Links > 1
+		switch {
+		case linked:
+			if err := res.removeInTheWay(node, target, location); err != nil {
+				return err
+			}
+			fresh, matches = true, nil
+		case unread:
+			err := res.removeInTheWay(node, target, location)
+			fresh = err == nil
 			if !fresh {
 				if err := res.sanitizeError(location, err); err != nil {
 					return err
 				}
 			}
-		} else {
-			fi, err := fs.Lstat(target)
+		default:
 			fresh = errors.Is(err, os.ErrNotExist) || err == nil && !fi.Mode().IsRegular()
+			if fresh {
+				res.changeDir(filepath.Dir(target))
+			}
+			res.clearRestrictingFlags(node, target)
 			// BackOtter: under --exact, a file restored elsewhere with
 			// the same contents (--clone-from) is cloned, not written; a
 			// clone that fails leaves the file as it was, to be written.
@@ -1230,14 +1334,15 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 				// a new target, it has the subfolder's node, and gets
 				// its casefolding while empty, as any other directory.
 				// BackOtter: otherwise it keeps its own metadata, but
-				// loses its XFS options until the end, as any directory
-				// that was there, so the entries made in it inherit
-				// none of them.
+				// loses its XFS options until the end once an entry is
+				// made in it, as any directory that was there
+				// (changeDir), so the entries made in it inherit none
+				// of them.
 				if targetNode == nil {
 					if err := res.ensureDir(target); err != nil {
 						return err
 					}
-					res.clearXFSOptions(target)
+					res.noteUntouchedDir(target, nil)
 					return nil
 				}
 				node = targetNode
@@ -1245,7 +1350,7 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 				return err
 			}
 			flags, _ := res.nodeFileFlags(node, location)
-			return res.ensureDirWithFlags(target, node, flags)
+			return res.ensureDirWithFlags(target, location, node, flags)
 		},
 
 		visitNode: func(node *data.Node, target, location string) error {
@@ -1300,7 +1405,7 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 					return nil
 				}
 				if shared {
-					removed, err := res.breakLinkForExact(node, target)
+					removed, err := res.breakLinkForExact(node, target, location)
 					if err != nil {
 						res.markUnbroken(location)
 						return err
@@ -1334,7 +1439,7 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 	// any other gets a name of its own, to be linked to in the second pass.
 	for _, g := range linkGroupOrder {
 		if !g.kept() {
-			removed, err := res.breakLinkForExact(g.node, g.target)
+			removed, err := res.breakLinkForExact(g.node, g.target, g.location)
 			if err != nil {
 				res.markUnbroken(g.location)
 				if err := res.sanitizeError(g.location, err); err != nil {
@@ -1399,6 +1504,9 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 			return nil
 		},
 		leaveDir: func(node *data.Node, target, location string, expectedFilenames []string) error {
+			// BackOtter: the restore is done with the directory's
+			// entries.
+			defer delete(res.untouchedDirs, target)
 			if res.opts.Delete {
 				if err := res.removeUnexpectedFiles(ctx, target, location, expectedFilenames); err != nil {
 					return err
@@ -1484,7 +1592,11 @@ func (res *Restorer) removeUnexpectedFiles(ctx context.Context, target, location
 			}
 
 			if !res.opts.DryRun {
-				// Perform the deletion
+				// Perform the deletion.  BackOtter: the directory loses
+				// the restricting flags that would refuse that, where
+				// its node says what they are (changeDir); what is
+				// removed keeps its own, and stays if they refuse it.
+				res.changeDir(target)
 				if err := fs.RemoveAll(nodeTarget); err != nil {
 					return err
 				}
