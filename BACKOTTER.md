@@ -345,8 +345,19 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   gets its metadata, and its flags in the late pass.  But a name of a file
   another name of which the restore removed or renamed over (as above),
   clearing its flags for that, loses them again: they were the restore's
-  to manage.  It is removed, held open as above, and the file's other
-  names, outside the target too, get them back.  The flags cleared: on FreeBSD immutable, append-only and undeletable, the owner's and
+  to manage.  It is removed, held open as above (one such name at a time),
+  and the file's other names, outside the target too, get them back.  What
+  the second pass replaces (a special file over such a file, a later name
+  of a hard-linked file linked over one) is removed between the passes, so
+  that `--delete` knows the file in every directory it empties, those
+  before the replaced name too; under `--dry-run` nothing is.  On the BSDs
+  a name that can't be held open (a hard-linked symlink) loses the flags
+  by path, and with it the file's other names: that is an error, not
+  silent.  A bcachefs snapshot can share its origin's device and inode
+  numbers, so an unexpected name of another file there may count as such
+  a name (removed past its flags; accepted).  An entry `--delete` removes
+  only part of (`RemoveAll` failing below it) is reported deleted for what
+  went.  The flags cleared: on FreeBSD immutable, append-only and undeletable, the owner's and
   the system's (`uchg`, `uappnd`, `uunlnk`, `schg`, `sappnd`, `sunlnk`), and
   ZFS's DOS read-only (`urdonly`), which refuses writes too; on NetBSD and
   OpenBSD `uchg`, `uappnd`, `schg`, `sappnd`; on DragonFly those and
@@ -706,6 +717,15 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   another was an error (putting the flags back by path found nothing),
   though the restore succeeded.  A failure to put back the flags of a
   file whose contents weren't backed up was reported twice.
+
+  0.19.1+backotter.12 fixed, after a review of .11: `--delete` still
+  failing on an unexpected name of such a file in a directory the second
+  pass had left before it replaced another name of the file (with a
+  symlink or another special file, or a hard link's later name); `--delete`
+  holding every such name in an entry open at once, and on the BSDs a
+  hard-linked file cleared by path losing its flags on its other names
+  without an error; and an entry `--delete` removed only part of reporting
+  nothing deleted.
 - The version reads `X.Y.Z+backotter.N`, so `restic version` and every
   snapshot's program version say which build made it.
 
