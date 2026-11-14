@@ -32,6 +32,7 @@ func TestRestoreExactBtrfs(t *testing.T) {
 	t.Run("CloneFrom", TestRestoreExactCloneFrom)
 	t.Run("OverAMatchingTree", TestRestoreExactOverAMatchingTree)
 	t.Run("HardLinks", TestRestoreExactHardLinks)
+	t.Run("HardLinksKept", TestRestoreExactHardLinksKept)
 	t.Run("TempNameCollision", TestRestoreExactTempNameCollision)
 	t.Run("CloneFailsSparse", TestRestoreExactCloneFailsSparse)
 	t.Run("Label", TestRestoreExactLabel)

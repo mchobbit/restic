@@ -77,6 +77,9 @@ type Restorer struct {
 	CloneSources *CloneSources
 	clonedFiles  uint64
 	clonedBytes  uint64
+	// unbroken are the files, by location, whose hard link --exact
+	// couldn't break, left as they are (markUnbroken).
+	unbroken map[string]struct{}
 }
 
 var restorerAbortOnAllErrors = func(_ string, err error) error { return err }
@@ -92,7 +95,8 @@ type Options struct {
 	// snapshot, writing only what differs (exact.go): it implies Delete and
 	// OverwriteAlways (every existing file's contents verified, blob by
 	// blob); an existing file with other names gets a name of its own
-	// first; an entry whose metadata already matches is left untouched, a
+	// first, unless its names are already exactly the snapshot's hard
+	// links; an entry whose metadata already matches is left untouched, a
 	// special file that is the same too; the target gets TargetNode's
 	// metadata.  As rustic-bko's restore --exact.
 	Exact bool
@@ -1122,6 +1126,12 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 	filerestorer.Error = res.Error
 	filerestorer.Info = res.Info
 
+	// BackOtter: under --exact, the hard-linked files whose first name
+	// is a file with other names and the right contents, by the inode and
+	// device in the snapshot, in the order met.
+	linkGroups := make(map[[2]uint64]*linkGroup)
+	var linkGroupOrder []*linkGroup
+
 	// writeFile gives the file node at target its contents: cloned from a
 	// file restored elsewhere (--clone-from), or written by the file
 	// restorer, over those of its blobs that match already (matches).
@@ -1240,6 +1250,9 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 
 			if node.Links > 1 {
 				if idx.Has(node.Inode, node.DeviceID) {
+					if g := linkGroups[[2]uint64{node.Inode, node.DeviceID}]; g != nil {
+						g.others = append(g.others, target)
+					}
 					// a hardlinked file does not increase the restore size
 					res.opts.Progress.AddFile(0)
 					return nil
@@ -1248,13 +1261,10 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 			}
 
 			// BackOtter: under --exact, a file there with other names
-			// gets one of its own first, so that no write reaches them.
-			if res.opts.Exact && !res.opts.DryRun {
-				if err := res.breakLinkForExact(node, target, location); err != nil {
-					return err
-				}
-			}
-
+			// gets one of its own before the restore writes to it, so
+			// that nothing reaches them, unless its names are already
+			// exactly the snapshot's (linkGroup).
+			shared := res.opts.Exact && !res.opts.DryRun && sharedFile(target)
 			sparse := res.nodeSparse(node, location)
 			buf, err = res.withOverwriteCheck(ctx, node, target, location, false, buf, func(updateMetadataOnly bool, matches *fileState) error {
 				// BackOtter: a file in the way loses the flags that
@@ -1266,6 +1276,24 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 					res.clearRestrictingFlags(node, target)
 				}
 				unread := res.warnUnread(node, location)
+				if shared && updateMetadataOnly && node.Links > 1 {
+					// Its names may be the snapshot's already: that
+					// is known once the first pass has seen them all.
+					g := &linkGroup{node: node, target: target, location: location, sparse: sparse, unread: unread}
+					linkGroups[[2]uint64{node.Inode, node.DeviceID}] = g
+					linkGroupOrder = append(linkGroupOrder, g)
+					return nil
+				}
+				if shared {
+					removed, err := res.breakLinkForExact(node, target)
+					if err != nil {
+						res.markUnbroken(location)
+						return err
+					}
+					if removed {
+						updateMetadataOnly, matches = false, nil
+					}
+				}
 				if updateMetadataOnly {
 					res.metadataOnly(node, target, location, sparse)
 					res.trackFile(location, true)
@@ -1278,6 +1306,30 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 	})
 	if err != nil {
 		return 0, err
+	}
+
+	// BackOtter: under --exact, each hard-linked file whose names in the
+	// target, all seen now, are exactly the snapshot's keeps its inode;
+	// any other gets a name of its own, to be linked to in the second pass.
+	for _, g := range linkGroupOrder {
+		if !g.kept() {
+			removed, err := res.breakLinkForExact(g.node, g.target)
+			if err != nil {
+				res.markUnbroken(g.location)
+				if err := res.sanitizeError(g.location, err); err != nil {
+					return 0, err
+				}
+				continue
+			}
+			if removed {
+				if err := writeFile(g.node, g.target, g.location, nil, g.sparse, g.unread); err != nil {
+					return 0, err
+				}
+				continue
+			}
+		}
+		res.metadataOnly(g.node, g.target, g.location, g.sparse)
+		res.trackFile(g.location, true)
 	}
 
 	if !res.opts.DryRun {
@@ -1301,13 +1353,20 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 			}
 
 			if idx.Has(node.Inode, node.DeviceID) && idx.Value(node.Inode, node.DeviceID) != location {
-				// BackOtter: under --exact, a name already of that file
-				// stays.
-				if res.opts.Exact && sameFile(filerestorer.targetPath(idx.Value(node.Inode, node.DeviceID)), target) {
-					return res.restoreNodeMetadataTo(node, target, location)
+				first := idx.Value(node.Inode, node.DeviceID)
+				if res.opts.Exact {
+					// BackOtter: under --exact, a name of a file left
+					// shared isn't linked to it, and a name already of
+					// that file stays (a group kept as it is).
+					if err := res.unbrokenLink(first); err != nil {
+						return err
+					}
+					if sameFile(filerestorer.targetPath(first), target) {
+						return res.restoreNodeMetadataTo(node, target, location)
+					}
 				}
 				_, err := res.withOverwriteCheck(ctx, node, target, location, true, nil, func(_ bool, _ *fileState) error {
-					return res.restoreHardlinkAt(node, filerestorer.targetPath(idx.Value(node.Inode, node.DeviceID)), target, location)
+					return res.restoreHardlinkAt(node, filerestorer.targetPath(first), target, location)
 				})
 				return err
 			}

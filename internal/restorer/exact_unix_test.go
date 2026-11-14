@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -65,7 +66,8 @@ func inodes(t *testing.T, dir string) []string {
 }
 
 // An --exact restore over a tree that already matches changes nothing: no
-// entry's inode or change time moves, the target's either.  (Not with
+// entry's inode or change time moves, the target's either, nor a hard-linked
+// file's, whose names are the snapshot's.  (Not with
 // symlinks on a mount with atimes: reading one moves its atime, which the
 // restore then sets again; TestRestoreExactSymlinks.)
 func TestRestoreExactOverAMatchingTree(t *testing.T) {
@@ -73,6 +75,7 @@ func TestRestoreExactOverAMatchingTree(t *testing.T) {
 	src := filepath.Join(tmp, "src")
 	rtest.OK(t, os.MkdirAll(filepath.Join(src, "etc", "empty"), 0o755))
 	rtest.OK(t, os.WriteFile(filepath.Join(src, "etc", "cfg"), []byte("cfg"), 0o600))
+	rtest.OK(t, os.Link(filepath.Join(src, "etc", "cfg"), filepath.Join(src, "etc", "cfg-link")))
 	rtest.OK(t, os.WriteFile(filepath.Join(src, "big"), make([]byte, 3<<20), 0o644))
 	rtest.OK(t, unix.Mkfifo(filepath.Join(src, "fifo"), 0o640))
 	old := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
@@ -102,8 +105,7 @@ func TestRestoreExactOverAMatchingTree(t *testing.T) {
 
 // Under --exact a file with other names gets one of its own before it is
 // written or given metadata: the other names keep their contents and
-// metadata.  The snapshot's hard links are made, and kept when they are
-// there.
+// metadata.  The snapshot's hard links are made.
 func TestRestoreExactHardLinks(t *testing.T) {
 	repo := repository.TestRepository(t)
 	for _, test := range []struct {
@@ -134,41 +136,147 @@ func TestRestoreExactHardLinks(t *testing.T) {
 		rtest.OK(t, err)
 		rtest.Equals(t, test.file.Mode, ai.Mode().Perm(), test.name+": the mode")
 	}
+}
 
+// linkedNames returns the inode and change time of each of names in dir,
+// and checks that they are one file.
+func linkedNames(t *testing.T, dir string, names ...string) (uint64, int64) {
+	t.Helper()
+	first, err := os.Lstat(filepath.Join(dir, names[0]))
+	rtest.OK(t, err)
+	for _, name := range names[1:] {
+		fi, err := os.Lstat(filepath.Join(dir, name))
+		rtest.OK(t, err)
+		rtest.Assert(t, os.SameFile(first, fi), "%v isn't %v", name, names[0])
+	}
+	ext := fs.ExtendedStat(first)
+	return ext.Inode, ext.ChangeTime.UnixNano()
+}
+
+// Under --exact a hard-linked file whose names in the target are already
+// exactly the snapshot's, with its contents, is left alone: it keeps its
+// inode, and its change time.  One that shares its file with a name outside
+// the target gets a file of its own, which the outside name never sees,
+// and so does one whose contents need writing.
+func TestRestoreExactHardLinksKept(t *testing.T) {
+	repo := repository.TestRepository(t)
 	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{
-		"a": File{Data: "x", Links: 2, Inode: 7},
-		"b": File{Data: "x", Links: 2, Inode: 7},
+		"a": File{Data: "x", Links: 2, Inode: 7, Mode: 0o640},
+		"b": File{Data: "x", Links: 2, Inode: 7, Mode: 0o640},
 	}}, noopGetGenericAttributes)
+	restore := func(dst string) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, err := NewRestorer(repo, sn, Options{Exact: true}).RestoreTo(ctx, dst)
+		rtest.OK(t, err)
+	}
+	check := func(dst string) {
+		t.Helper()
+		for _, name := range []string{"a", "b"} {
+			data, err := os.ReadFile(filepath.Join(dst, name))
+			rtest.OK(t, err)
+			rtest.Equals(t, "x", string(data), name)
+		}
+	}
+
+	// two names that aren't linked are linked, and stay so
 	dst := rtest.TempDir(t)
 	rtest.OK(t, os.WriteFile(filepath.Join(dst, "a"), []byte("x"), 0o644))
 	rtest.OK(t, os.WriteFile(filepath.Join(dst, "b"), []byte("x"), 0o644))
-	for i := 0; i < 2; i++ {
-		exactRestore(t, repo, sn, dst)
-		rtest.Assert(t, sameFile(filepath.Join(dst, "a"), filepath.Join(dst, "b")), "round %d: a and b not linked", i)
+	restore(dst)
+	inode, ctime := linkedNames(t, dst, "a", "b")
+	restore(dst)
+	inode2, ctime2 := linkedNames(t, dst, "a", "b")
+	rtest.Equals(t, inode, inode2, "the inode of a kept group")
+	rtest.Equals(t, ctime, ctime2, "the change time of a kept group")
+	check(dst)
+
+	for _, test := range []struct {
+		name, data string
+	}{
+		{"a name outside the target", "x"},
+		{"other contents", "y"},
+	} {
+		tmp := rtest.TempDir(t)
+		dst, outside := filepath.Join(tmp, "dst"), filepath.Join(tmp, "outside")
+		rtest.OK(t, os.Mkdir(dst, 0o755))
+		rtest.OK(t, os.WriteFile(outside, []byte(test.data), 0o644))
+		rtest.OK(t, os.Link(outside, filepath.Join(dst, "a")))
+		rtest.OK(t, os.Link(outside, filepath.Join(dst, "b")))
+		restore(dst)
+		linkedNames(t, dst, "a", "b")
+		check(dst)
+		fi, err := os.Lstat(outside)
+		rtest.OK(t, err)
+		rtest.Equals(t, uint64(1), fs.ExtendedStat(fi).Links, test.name+": the outside name's links")
+		rtest.Equals(t, os.FileMode(0o644), fi.Mode().Perm(), test.name+": the outside name's mode")
+		data, err := os.ReadFile(outside)
+		rtest.OK(t, err)
+		rtest.Equals(t, test.data, string(data), test.name+": the outside name's contents")
 	}
+
+	// the names linked, but with other contents: written, and linked
+	dst = rtest.TempDir(t)
+	rtest.OK(t, os.WriteFile(filepath.Join(dst, "a"), []byte("y"), 0o640))
+	rtest.OK(t, os.Link(filepath.Join(dst, "a"), filepath.Join(dst, "b")))
+	restore(dst)
+	linkedNames(t, dst, "a", "b")
+	check(dst)
 }
 
-// Under --exact a symlink to the same target stays; one to another is
-// replaced.
-func TestRestoreExactSymlinks(t *testing.T) {
+// Under --exact a file whose hard link can't be broken is left as it is,
+// with an error (the restore exits 1): no contents, no metadata, and none
+// of the snapshot's other names for it linked to it, so that nothing
+// reaches the name outside the target.
+func TestRestoreExactUnbrokenLink(t *testing.T) {
+	defer func(orig func(string) (bool, error)) { breakHardLink = orig }(breakHardLink)
+	breakHardLink = func(path string) (bool, error) {
+		return false, &os.PathError{Op: "unlink", Path: path, Err: os.ErrPermission}
+	}
 	repo := repository.TestRepository(t)
-	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{
-		"same":  Symlink{Target: "t"},
-		"other": Symlink{Target: "u"},
-	}}, noopGetGenericAttributes)
-	dst := rtest.TempDir(t)
-	rtest.OK(t, os.Symlink("t", filepath.Join(dst, "same")))
-	rtest.OK(t, os.Symlink("v", filepath.Join(dst, "other")))
-	before, err := os.Lstat(filepath.Join(dst, "same"))
-	rtest.OK(t, err)
+	for _, test := range []struct {
+		name   string
+		nodes  map[string]Node
+		errors []string
+	}{
+		{"other contents", map[string]Node{"a": File{Data: "new", Mode: 0o600}}, []string{"/a"}},
+		{"other mode", map[string]Node{"a": File{Data: "old", Mode: 0o600}}, []string{"/a"}},
+		{"a hard-linked file", map[string]Node{
+			"a": File{Data: "old", Mode: 0o600, Links: 2, Inode: 7},
+			"b": File{Data: "old", Mode: 0o600, Links: 2, Inode: 7},
+		}, []string{"/a", "/b"}},
+	} {
+		sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: test.nodes}, noopGetGenericAttributes)
+		tmp := rtest.TempDir(t)
+		dst, outside := filepath.Join(tmp, "dst"), filepath.Join(tmp, "outside")
+		rtest.OK(t, os.Mkdir(dst, 0o755))
+		rtest.OK(t, os.WriteFile(outside, []byte("old"), 0o644))
+		rtest.OK(t, os.Link(outside, filepath.Join(dst, "a")))
 
-	exactRestore(t, repo, sn, dst)
-	after, err := os.Lstat(filepath.Join(dst, "same"))
-	rtest.OK(t, err)
-	rtest.Assert(t, os.SameFile(before, after), "the same symlink replaced")
-	link, err := os.Readlink(filepath.Join(dst, "other"))
-	rtest.OK(t, err)
-	rtest.Equals(t, "u", link)
+		res := NewRestorer(repo, sn, Options{Exact: true})
+		var errs []string
+		res.Error = func(location string, err error) error {
+			errs = append(errs, location)
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err := res.RestoreTo(ctx, dst)
+		cancel()
+		rtest.OK(t, err)
+		rtest.Equals(t, test.errors, errs, test.name)
+
+		linkedNames(t, tmp, "outside", "dst/a")
+		fi, err := os.Lstat(outside)
+		rtest.OK(t, err)
+		rtest.Equals(t, os.FileMode(0o644), fi.Mode().Perm(), test.name+": the outside name's mode")
+		rtest.Equals(t, uint64(2), fs.ExtendedStat(fi).Links, test.name+": the outside name's links")
+		data, err := os.ReadFile(outside)
+		rtest.OK(t, err)
+		rtest.Equals(t, "old", string(data), test.name+": the outside name's contents")
+		_, err = os.Lstat(filepath.Join(dst, "b"))
+		rtest.Assert(t, errors.Is(err, os.ErrNotExist), "%v: b made: %v", test.name, err)
+	}
 }
 
 // Under --exact an entry of the snapshot named as the temporary file a
@@ -263,4 +371,27 @@ func TestRestoreExactCloneFailsSparse(t *testing.T) {
 	rtest.Equals(t, uint64(0), files, "files cloned without reflinks")
 	got := getBlockCount(t, filepath.Join(dst, "f")) * 512
 	rtest.Assert(t, got < size/2, "not written sparse: %d bytes of blocks for %d", got, size)
+}
+
+// Under --exact a symlink to the same target stays; one to another is
+// replaced.
+func TestRestoreExactSymlinks(t *testing.T) {
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{
+		"same":  Symlink{Target: "t"},
+		"other": Symlink{Target: "u"},
+	}}, noopGetGenericAttributes)
+	dst := rtest.TempDir(t)
+	rtest.OK(t, os.Symlink("t", filepath.Join(dst, "same")))
+	rtest.OK(t, os.Symlink("v", filepath.Join(dst, "other")))
+	before, err := os.Lstat(filepath.Join(dst, "same"))
+	rtest.OK(t, err)
+
+	exactRestore(t, repo, sn, dst)
+	after, err := os.Lstat(filepath.Join(dst, "same"))
+	rtest.OK(t, err)
+	rtest.Assert(t, os.SameFile(before, after), "the same symlink replaced")
+	link, err := os.Readlink(filepath.Join(dst, "other"))
+	rtest.OK(t, err)
+	rtest.Equals(t, "u", link)
 }

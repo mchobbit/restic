@@ -100,7 +100,7 @@ func (opts *RestoreOptions) AddFlags(f *pflag.FlagSet) {
 	}
 	// BackOtter: for bko-holt's btrfs snapshots, each a snapshot of a tree
 	// restored before, as rustic-bko's (internal/restorer/exact.go).
-	f.BoolVar(&opts.Exact, "exact", false, "make the target exactly the snapshot, writing only what differs: implies --delete and --overwrite always (existing files verified blob by blob); a file with other names gets a name of its own first; an entry whose metadata already matches is left untouched")
+	f.BoolVar(&opts.Exact, "exact", false, "make the target exactly the snapshot, writing only what differs: implies --delete and --overwrite always (existing files verified blob by blob); a file with other names gets a name of its own first, unless they are exactly its hard links in the snapshot; an entry whose metadata already matches is left untouched")
 	f.StringVar(&opts.CloneFrom, "clone-from", "", "with --exact, `PATH=DIR`: files whose contents the snapshot's PATH has, restored at DIR (unchanged since), are cloned from there instead of written")
 	// BackOtter: bko-holt's main restore, whose target holds other
 	// subvolumes (not fresh) and whose root's metadata the backup holds only

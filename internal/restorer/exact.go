@@ -165,23 +165,88 @@ func relBelow(dir, path string) (string, bool) {
 	return rel, true
 }
 
-// breakLinkForExact gives the existing regular file at target, when it has
-// other names, a name of its own first (fs.BreakHardLink), so that no write
-// or metadata change of the restore reaches them; the second pass makes the
-// hard links the snapshot has.  Its restricting flags come off first, where
-// the node says what they are, for the rename or removal.
-func (res *Restorer) breakLinkForExact(node *data.Node, target, location string) error {
+// breakHardLink is fs.BreakHardLink, replaced by tests.
+var breakHardLink = fs.BreakHardLink
+
+// sharedFile tells whether target is a regular file with other names, which
+// under --exact gets a name of its own before the restore writes to it
+// (breakLinkForExact), unless its names are already exactly the snapshot's
+// (linkGroup).
+func sharedFile(target string) bool {
 	fi, err := fs.Lstat(target)
-	if err != nil || !fi.Mode().IsRegular() || fs.ExtendedStat(fi).Links <= 1 {
-		return nil
-	}
+	return err == nil && fi.Mode().IsRegular() && fs.ExtendedStat(fi).Links > 1
+}
+
+// breakLinkForExact gives the existing regular file at target, which has
+// other names, a name of its own (fs.BreakHardLink), so that no write or
+// metadata change of the restore reaches them; the second pass makes the
+// hard links the snapshot has.  Its restricting flags come off first, where
+// the node says what they are, for the rename or removal.  It tells whether
+// target is gone (removed where the file system can't clone), to be written
+// whole.  After an error target is still shared: the restore leaves it
+// alone (markUnbroken).
+func (res *Restorer) breakLinkForExact(node *data.Node, target string) (removed bool, err error) {
 	res.clearRestrictingFlags(node, target)
-	cloned, err := fs.BreakHardLink(target)
+	cloned, err := breakHardLink(target)
 	if err != nil {
-		return res.sanitizeError(location, fmt.Errorf("its hard link not broken: %w", err))
+		return false, fmt.Errorf("left as it is, its hard link not broken: %w", err)
 	}
 	debug.Log("hard link of %v broken, cloned: %v", target, cloned)
-	return nil
+	return !cloned, nil
+}
+
+// markUnbroken notes that the file at location, whose hard link
+// breakLinkForExact couldn't break, is left as it is: no contents, no
+// holes filled, no metadata, nor any of the snapshot's other names for it
+// linked to it (unbrokenLink), so that nothing of the restore reaches the
+// names it shares the file with.
+func (res *Restorer) markUnbroken(location string) {
+	if res.unbroken == nil {
+		res.unbroken = make(map[string]struct{})
+	}
+	res.unbroken[location] = struct{}{}
+}
+
+// unbrokenLink returns the error for the name at location of a hard-linked
+// file whose first name, first, is left as it is (markUnbroken), and so
+// isn't linked to: nil when first isn't.
+func (res *Restorer) unbrokenLink(first string) error {
+	if _, ok := res.unbroken[first]; !ok {
+		return nil
+	}
+	return fmt.Errorf("not linked to %v, left as it is: its hard link not broken", first)
+}
+
+// linkGroup is, under --exact, a hard-linked file of the snapshot whose
+// first name in the target is a file with other names and the snapshot's
+// contents: it is left alone when its names in the target are already
+// exactly the snapshot's (kept), and otherwise gets a name of its own, once
+// the first pass has seen them all (RestoreTo).
+type linkGroup struct {
+	node             *data.Node
+	target, location string
+	sparse, unread   bool
+	// others are the targets of the snapshot's other names for it.
+	others []string
+}
+
+// kept tells whether the names the target has for g's file are exactly the
+// snapshot's, as one file: the file at g's first name has a link for each
+// of them and no more (none outside the target, or the restore), and every
+// other name is that file.  Then nothing of the restore can reach a name
+// the snapshot hasn't got, and the group keeps its inode.
+func (g *linkGroup) kept() bool {
+	fi, err := fs.Lstat(g.target)
+	if err != nil || !fi.Mode().IsRegular() || fs.ExtendedStat(fi).Links != uint64(1+len(g.others)) {
+		return false
+	}
+	for _, other := range g.others {
+		ofi, err := fs.Lstat(other)
+		if err != nil || !os.SameFile(fi, ofi) {
+			return false
+		}
+	}
+	return true
 }
 
 // cloneOK tells whether node's contents may come from a clone: not when its
