@@ -4,6 +4,7 @@ package fs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/restic/restic/internal/debug"
@@ -124,13 +125,22 @@ func clearRestrictingFlagsHeld(path string) (putBack func() error) {
 // clearRestrictingFlagsByPath is ClearRestrictingFlags for what
 // clearRestrictingFlagsHeld can't hold.  Its putBack goes by path, which
 // the restore has removed by then unless the removal failed: nothing there
-// is nothing to do (the file's other names, if any, can't be reached).
+// is nothing to do for a file with no other names.  One with other names
+// that lost its flags here can't be reached through them, and putBack says
+// so.
 func clearRestrictingFlagsByPath(path string) (putBack func() error) {
+	var st unix.Stat_t
+	linked := unix.Lstat(path, &st) == nil && st.Nlink > 1
 	byPath := ClearRestrictingFlags(path)
 	return func() error {
-		if err := byPath(); err != nil && !errors.Is(err, unix.ENOENT) {
+		err := byPath()
+		if !errors.Is(err, unix.ENOENT) {
 			return err
 		}
-		return nil
+		if !linked {
+			return nil // gone, and no other names to keep them
+		}
+		return fmt.Errorf("%v not held open: its %d other names may have lost its restricting flags %#x",
+			path, uint64(st.Nlink)-1, uint32(st.Flags)&restrictingFlags)
 	}
 }

@@ -7,13 +7,16 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/repository"
 	rtest "github.com/restic/restic/internal/test"
+	restoreui "github.com/restic/restic/internal/ui/restore"
 	"golang.org/x/sys/unix"
 )
 
@@ -401,4 +404,175 @@ func clearImmutableTree(dir string) {
 		}
 		return nil
 	})
+}
+
+// --delete (plain or with --exact) removes the names the snapshot hasn't
+// got of an immutable file that the second pass replaces (with a symbolic
+// link, or with a later name of a hard-linked file), in a directory left
+// before the replaced name (a/) and after it (zz/): the second pass leaves
+// a/ before it reaches z/.  The name outside the target keeps the file and
+// its flags.  The snapshot has a/k, z/a and zz/k; the target has a/b, z/a
+// and zz/b, one immutable file.
+func TestRestoreDeleteNamesOfSecondPassReplaced(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		replaced string // the name in z/ the second pass replaces
+		// src makes the entries of the snapshot outside a/ and zz/.
+		src   func(t *testing.T, src string)
+		check func(t *testing.T, dst string)
+	}{
+		{
+			name:     "symlink",
+			replaced: "z/a",
+			src: func(t *testing.T, src string) {
+				rtest.OK(t, os.Symlink("t", filepath.Join(src, "z", "a")))
+			},
+			check: func(t *testing.T, dst string) {
+				link, err := os.Readlink(filepath.Join(dst, "z", "a"))
+				rtest.OK(t, err)
+				rtest.Equals(t, "t", link)
+			},
+		},
+		{
+			name:     "hardlink",
+			replaced: "z/second",
+			src: func(t *testing.T, src string) {
+				mkdirMode(t, filepath.Join(src, "m"), 0o755)
+				first := filepath.Join(src, "m", "first")
+				rtest.OK(t, os.WriteFile(first, []byte("new"), 0o644))
+				rtest.OK(t, os.Link(first, filepath.Join(src, "z", "second")))
+			},
+			check: func(t *testing.T, dst string) {
+				first, second := filepath.Join(dst, "m", "first"), filepath.Join(dst, "z", "second")
+				rtest.Assert(t, sameFile(first, second), "second not a link of first")
+				got, err := os.ReadFile(second)
+				rtest.OK(t, err)
+				rtest.Equals(t, "new", string(got))
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tmp := rtest.TempDir(t)
+			t.Cleanup(func() { clearImmutableTree(tmp) })
+			src := filepath.Join(tmp, "src")
+			for _, dir := range []string{"a", "z", "zz"} {
+				mkdirMode(t, filepath.Join(src, dir), 0o755)
+			}
+			rtest.OK(t, os.WriteFile(filepath.Join(src, "a", "k"), []byte("k"), 0o644))
+			rtest.OK(t, os.WriteFile(filepath.Join(src, "zz", "k"), []byte("k"), 0o644))
+			test.src(t, src)
+			repo := repository.TestRepository(t)
+			sn, node := exactBackup(t, repo, src)
+			sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".10"
+
+			for _, mode := range restoreModes[1:] {
+				t.Run(mode.name, func(t *testing.T) {
+					dst, outside := filepath.Join(tmp, mode.name), filepath.Join(tmp, mode.name+"-outside")
+					siblings := linkedInTarget(t, dst, outside, test.replaced)
+
+					res := NewRestorer(repo, sn, mode.opts)
+					res.TargetNode = node
+					errs := collectErrors(res)
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					_, err := res.RestoreTo(ctx, dst)
+					rtest.OK(t, err)
+					rtest.Equals(t, []string(nil), *errs)
+
+					for _, name := range siblings {
+						_, err := os.Lstat(filepath.Join(dst, name))
+						rtest.Assert(t, errors.Is(err, os.ErrNotExist), "%v not removed: %v", name, err)
+					}
+					test.check(t, dst)
+					rtest.Assert(t, isImmutable(t, outside), "the outside name lost its flags")
+					got, err := os.ReadFile(outside)
+					rtest.OK(t, err)
+					rtest.Equals(t, "old", string(got))
+				})
+			}
+
+			// --dry-run removes nothing, and leaves the flags alone.
+			t.Run("dry-run", func(t *testing.T) {
+				dst, outside := filepath.Join(tmp, "dry"), filepath.Join(tmp, "dry-outside")
+				names := append(linkedInTarget(t, dst, outside, test.replaced), test.replaced)
+				res := NewRestorer(repo, sn, Options{Delete: true, DryRun: true})
+				res.TargetNode = node
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				_, err := res.RestoreTo(ctx, dst)
+				rtest.OK(t, err)
+				for _, name := range names {
+					rtest.Assert(t, sameFile(outside, filepath.Join(dst, name)), "%v removed or replaced", name)
+				}
+				rtest.Assert(t, isImmutable(t, outside), "the file lost its flags")
+			})
+		})
+	}
+}
+
+// linkedInTarget makes the target dst for TestRestoreDeleteNamesOfSecondPassReplaced:
+// a/k and zz/k, and the file outside, immutable, with the names a/b, zz/b
+// and replaced too.  It returns the names the snapshot hasn't got.
+func linkedInTarget(t *testing.T, dst, outside, replaced string) []string {
+	t.Helper()
+	for _, dir := range []string{"a", "z", "zz"} {
+		mkdirMode(t, filepath.Join(dst, dir), 0o755)
+	}
+	rtest.OK(t, os.WriteFile(filepath.Join(dst, "a", "k"), []byte("k"), 0o644))
+	rtest.OK(t, os.WriteFile(filepath.Join(dst, "zz", "k"), []byte("k"), 0o644))
+	rtest.OK(t, os.WriteFile(outside, []byte("old"), 0o644))
+	siblings := []string{"a/b", "zz/b"}
+	for _, name := range append(siblings, replaced) {
+		rtest.OK(t, os.Link(outside, filepath.Join(dst, name)))
+	}
+	setImmutable(t, outside)
+	return siblings
+}
+
+// deletionPrinter records the items a restore reports deleted.
+type deletionPrinter struct {
+	printerMock
+	mu      sync.Mutex
+	deleted []string
+}
+
+func (p *deletionPrinter) CompleteItem(action restoreui.ItemAction, item string, _ uint64) {
+	if action != restoreui.ActionDeleted {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deleted = append(p.deleted, item)
+}
+
+// --delete that fails partway through an unexpected directory, at an entry
+// immutable on its own, reports as deleted what went before the failure,
+// and only that.
+func TestRestoreDeletePartlyRemoved(t *testing.T) {
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{"k": File{Data: "k"}}}, noopGetGenericAttributes)
+	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".10"
+	dst := rtest.TempDir(t)
+	t.Cleanup(func() { clearImmutableTree(dst) })
+	u := filepath.Join(dst, "u")
+	mkdirMode(t, filepath.Join(u, "sub"), 0o755)
+	for _, name := range []string{"k", "u/a", "u/own", "u/sub/b"} {
+		rtest.OK(t, os.WriteFile(filepath.Join(dst, name), []byte(name), 0o644))
+	}
+	setImmutable(t, filepath.Join(u, "own"))
+
+	printer := &deletionPrinter{}
+	res := NewRestorer(repo, sn, Options{Delete: true, Progress: restoreui.NewProgress(printer, 0)})
+	errs := collectErrors(res)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := res.RestoreTo(ctx, dst)
+	rtest.OK(t, err)
+	sep := string(filepath.Separator)
+	rtest.Assert(t, len(*errs) == 1 && strings.HasPrefix((*errs)[0], sep+"u: "), "errors %v", *errs)
+
+	sort.Strings(printer.deleted)
+	want := []string{filepath.Join(u, "a"), filepath.Join(u, "sub"), filepath.Join(u, "sub", "b")}
+	rtest.Equals(t, want, printer.deleted)
+	rtest.Assert(t, isImmutable(t, filepath.Join(u, "own")), "own lost its flags")
 }

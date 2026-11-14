@@ -13,7 +13,8 @@ func noPutBack() error { return nil }
 // once.  What can't be held (a symbolic link on the BSDs, which can't be
 // opened; a file the restore may not open) is cleared by
 // ClearRestrictingFlags, whose putBack goes by path: once the name is gone,
-// there is nothing to do.
+// there is nothing to do, but for a file with other names, which may have
+// lost its flags, and putBack says so.
 func ClearRestrictingFlagsHeld(path string) (putBack func() error) {
 	return clearRestrictingFlagsHeld(path)
 }

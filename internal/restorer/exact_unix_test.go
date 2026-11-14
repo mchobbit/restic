@@ -450,3 +450,40 @@ func TestRestoreExactSymlinks(t *testing.T) {
 	rtest.OK(t, err)
 	rtest.Equals(t, "u", link)
 }
+
+// --delete holds open one name at a time of the files the restore replaced
+// another name of (removeUnexpected): each is removed before the next is
+// held, so that a directory of many takes no more descriptors.
+func TestRestoreDeleteHoldsOneReplacedName(t *testing.T) {
+	defer func(orig func(string) func() error) { clearFlagsHeld = orig }(clearFlagsHeld)
+	var holds, held, most int
+	clearFlagsHeld = func(path string) func() error {
+		holds++
+		held++
+		most = max(most, held)
+		return func() error {
+			held--
+			return nil
+		}
+	}
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{"f": File{Data: "snapshot"}}}, noopGetGenericAttributes)
+	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".10"
+	tmp := rtest.TempDir(t)
+	dst, outside := filepath.Join(tmp, "dst"), filepath.Join(tmp, "outside")
+	rtest.OK(t, os.MkdirAll(filepath.Join(dst, "d"), 0o755))
+	rtest.OK(t, os.WriteFile(outside, []byte("outside"), 0o644))
+	names := []string{"f", "d/x1", "d/x2", "d/x3"}
+	for _, name := range names {
+		rtest.OK(t, os.Link(outside, filepath.Join(dst, name)))
+	}
+
+	exactRestoreWith(t, NewRestorer(repo, sn, Options{Delete: true}), dst)
+	rtest.Equals(t, len(names), holds, "names held")
+	rtest.Equals(t, 1, most, "names held at once")
+	_, err := os.Lstat(filepath.Join(dst, "d"))
+	rtest.Assert(t, errors.Is(err, os.ErrNotExist), "d not removed: %v", err)
+	got, err := os.ReadFile(outside)
+	rtest.OK(t, err)
+	rtest.Equals(t, "outside", string(got))
+}

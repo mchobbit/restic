@@ -54,7 +54,12 @@ type Restorer struct {
 	// a name of which the restore removed or renamed another file over,
 	// clearing their restricting flags for that: they were the restore's
 	// to manage, and --delete clears them again for an unexpected name of
-	// such a file (removeUnexpected).
+	// such a file (removeUnexpected).  All are noted before the second
+	// pass, which runs --delete, leaves a directory: what it replaces
+	// itself goes first (removeReplacedEarly).  A bcachefs snapshot can
+	// share the device and inode numbers of its origin's files, so a name
+	// there of another file may count too: --delete removes it all the
+	// same, only past its restricting flags.
 	replacedLinks map[[2]uint64]struct{}
 	// warned are the warnings given once per restore, by key, with the
 	// number of times each came up; see warnAbout.
@@ -1267,6 +1272,10 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 	linkGroups := make(map[[2]uint64]*linkGroup)
 	var linkGroupOrder []*linkGroup
 
+	// BackOtter: under --delete, the files with other names in the way of
+	// what the second pass replaces (removeReplacedEarly).
+	var inTheWay []secondPassReplacement
+
 	// writeFile gives the file node at target its contents: cloned from a
 	// file restored elsewhere (--clone-from), or written by the file
 	// restorer, over those of its blobs that match already (matches).
@@ -1403,6 +1412,9 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 			}
 
 			if node.Type != data.NodeTypeFile {
+				if res.linkedInTheWay(node, target) {
+					inTheWay = append(inTheWay, secondPassReplacement{node: node, target: target, location: location})
+				}
 				res.opts.Progress.AddFile(0)
 				return nil
 			}
@@ -1411,6 +1423,10 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 				if idx.Has(node.Inode, node.DeviceID) {
 					if g := linkGroups[[2]uint64{node.Inode, node.DeviceID}]; g != nil {
 						g.others = append(g.others, target)
+					}
+					if res.linkedInTheWay(node, target) {
+						first := idx.Value(node.Inode, node.DeviceID)
+						inTheWay = append(inTheWay, secondPassReplacement{node: node, target: target, location: location, first: first})
 					}
 					// a hardlinked file does not increase the restore size
 					res.opts.Progress.AddFile(0)
@@ -1503,6 +1519,12 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 		if err != nil {
 			return 0, err
 		}
+	}
+
+	// BackOtter: what the second pass replaces that has other names goes
+	// now, so that --delete knows them in every directory it leaves.
+	if err := res.removeReplacedEarly(inTheWay, filerestorer.targetPath); err != nil {
+		return 0, err
 	}
 
 	debug.Log("second pass for %q", dst)
@@ -1644,26 +1666,31 @@ func (res *Restorer) removeUnexpectedFiles(ctx context.Context, target, location
 				continue
 			}
 
+			var delErr error
 			if !res.opts.DryRun {
 				// Perform the deletion.  BackOtter: the directory loses
 				// the restricting flags that would refuse that, where
-				// its node says what they are (changeDir).
+				// its node says what they are (changeDir).  A removal
+				// that fails may have removed some of it first: what
+				// is gone is reported as deleted.
 				res.changeDir(target)
 				gone, err := res.removeUnexpected(nodeTarget, nodeLocation, replaced)
 				if !gone {
 					err = res.sanitizeError(nodeLocation, err)
+					filesToDelete = slices.DeleteFunc(filesToDelete, func(path string) bool {
+						_, err := fs.Lstat(path)
+						return !errors.Is(err, os.ErrNotExist)
+					})
 				}
-				if err != nil {
-					return err
-				}
-				if !gone {
-					continue
-				}
+				delErr = err
 			}
 
 			// Report paths as deleted only after successful removal
 			for _, f := range slices.Backward(filesToDelete) {
 				res.opts.Progress.ReportDeletion(f)
+			}
+			if delErr != nil {
+				return delErr
 			}
 		}
 	}
@@ -1681,25 +1708,93 @@ func (res *Restorer) replacedLink(fi os.FileInfo) bool {
 	return ok
 }
 
+// secondPassReplacement is a node the second pass of a restore replaces
+// what is at target with, a file with other names: a special file, or a
+// later name of a hard-linked file, whose first name's location is first.
+type secondPassReplacement struct {
+	node                    *data.Node
+	target, location, first string
+}
+
+// linkedInTheWay tells whether what is at target, in the way of node, which
+// the second pass replaces (restoreNodeTo, restoreHardlinkAt), is a file
+// with other names that a removal would note in replacedLinks
+// (clearRestrictingFlagsHeld): only under --delete, which needs them, and
+// not under --dry-run, which removes nothing.
+func (res *Restorer) linkedInTheWay(node *data.Node, target string) bool {
+	if !res.opts.Delete || res.opts.DryRun || !res.nodeFlagsKnown(node) {
+		return false
+	}
+	_, linked := linkedFileID(target)
+	return linked
+}
+
+// removeReplacedEarly removes, between the passes, what the second pass
+// would replace among inTheWay (linkedInTheWay), as it would
+// (removeInTheWay), so that the files are in replacedLinks before the
+// second pass leaves any directory: --delete removes their unexpected
+// names there, in directories before the replaced one too.  The second
+// pass then finds nothing in the way.  What can't be removed is left for
+// the second pass, which tries again and reports it.  targetPath gives a
+// location's target.
+func (res *Restorer) removeReplacedEarly(inTheWay []secondPassReplacement, targetPath func(string) string) error {
+	for _, r := range inTheWay {
+		if !res.secondPassReplaces(r, targetPath) {
+			continue
+		}
+		gone, err := res.removeInTheWay(r.node, r.target, r.location)
+		if !gone {
+			debug.Log("%v not removed early: %v", r.target, err)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// secondPassReplaces tells whether the second pass replaces what is at
+// r.target, a file with other names, as it decides it there: not a special
+// file kept (keptSpecial) or a name of a file kept shared under --exact
+// (unbrokenLink, sameFile), nor what --overwrite keeps.
+func (res *Restorer) secondPassReplaces(r secondPassReplacement, targetPath func(string) string) bool {
+	if r.first != "" {
+		if res.opts.Exact && (res.unbrokenLink(r.first) != nil || sameFile(targetPath(r.first), r.target)) {
+			return false
+		}
+	} else if res.keptSpecial(r.node, r.target) {
+		return false
+	}
+	overwrite, err := shouldOverwrite(res.opts.Overwrite, r.node, r.target)
+	if err != nil || !overwrite {
+		return false
+	}
+	_, linked := linkedFileID(r.target)
+	return linked
+}
+
 // removeUnexpected removes path, which --delete removes, and everything
 // below it (fs.RemoveAll), as in stock restic: what keeps restricting
 // flags of its own stays, and that is the error.  But replaced, the names
 // there of files the restore replaced another name of (replacedLink),
 // lose those flags first, which were the restore's to manage
-// (clearRestrictingFlagsHeld), and the files' other names, outside the
-// target too, get them back once these are gone.  It tells whether path is
-// gone, as removeInTheWay does, and reports for location the flags that
-// can't be put back.
+// (clearRestrictingFlagsHeld), and are removed one at a time, each held
+// open only until it is gone, so that the files' other names, outside the
+// target too, get them back.  It tells whether path is gone, as
+// removeInTheWay does, and reports for location the flags that can't be
+// put back.
 func (res *Restorer) removeUnexpected(path, location string, replaced []string) (gone bool, err error) {
-	putBacks := make([]func() error, 0, len(replaced))
-	for _, name := range replaced {
-		putBacks = append(putBacks, clearFlagsHeld(name))
-	}
-	err = fs.RemoveAll(path)
 	var perr error
-	for _, putBack := range putBacks {
+	for _, name := range replaced {
+		putBack := clearFlagsHeld(name)
+		// One that stays makes RemoveAll fail, below.
+		if err := fs.Remove(name); err != nil {
+			debug.Log("%v not removed: %v", name, err)
+		}
 		perr = errors.Join(perr, putBack())
 	}
+	err = fs.RemoveAll(path)
 	if perr != nil {
 		perr = fmt.Errorf("restricting flags not put back on its other names: %w", perr)
 	}
