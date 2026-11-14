@@ -1289,7 +1289,10 @@ func TestRestorerUnread(t *testing.T) {
 }
 
 func TestRestorerOverwriteBehavior(t *testing.T) {
-	baseTime := time.Now()
+	// BackOtter: whole seconds, which every file system keeps: HAMMER2
+	// (DragonFly) keeps microseconds, and a node's mtime with more was
+	// newer than its own restored file's.
+	baseTime := time.Now().Truncate(time.Second)
 	baseSnapshot := Snapshot{
 		Nodes: map[string]Node{
 			"foo": File{Data: "content: foo\n", ModTime: baseTime},
@@ -1540,7 +1543,9 @@ func TestRestoreIfChanged(t *testing.T) {
 	rtest.Equals(t, len(modData), len(origData), "broken testcase")
 	snapshot := Snapshot{
 		Nodes: map[string]Node{
-			"foo": File{Data: origData, ModTime: time.Now()},
+			// BackOtter: whole seconds, which every file system keeps
+			// (HAMMER2 keeps microseconds: TestRestorerOverwriteBehavior)
+			"foo": File{Data: origData, ModTime: time.Now().Truncate(time.Second)},
 		},
 	}
 

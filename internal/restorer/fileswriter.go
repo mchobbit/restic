@@ -93,8 +93,10 @@ func createFile(path string, createSize int64, sparse bool, allowRecursiveDelete
 		if f, err = fs.OpenFile(path, fs.O_WRONLY|fs.O_NOFOLLOW, 0600); err != nil {
 			return nil, err
 		}
-	} else if err != nil && (errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EISDIR)) {
-		// symlink or directory, try to remove it later on
+	} else if err != nil && (fs.IsNotFollowed(err) || errors.Is(err, syscall.EISDIR)) {
+		// symlink or directory, try to remove it later on.  BackOtter: a
+		// symlink is EMLINK on FreeBSD and DragonFly, EFTYPE on NetBSD
+		// (fs.IsNotFollowed), where it was an error.
 		f = nil
 	} else if err != nil {
 		return nil, err
