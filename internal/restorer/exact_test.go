@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -329,4 +330,34 @@ func TestRestoreExactCloneFrom(t *testing.T) {
 	res := NewRestorer(repo, &liveSn, Options{Exact: true})
 	res.CloneSources = sources
 	exactRestoreWith(t, res, live)
+}
+
+// Under --exact an SELinux label the node hasn't got that can't be removed
+// (EACCES where SELinux is enforced) is an error for each file, naming it,
+// so that the restore exits 1 (S10).
+func TestRestoreExactLabelNotRemoved(t *testing.T) {
+	defer func(orig func(string) error) { removeSELinuxLabel = orig }(removeSELinuxLabel)
+	removeSELinuxLabel = func(path string) error {
+		return &os.PathError{Op: "removexattr", Path: path, Err: os.ErrPermission}
+	}
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{
+		"f": File{Data: "f"},
+		"g": File{Data: "g"},
+	}}, noopGetGenericAttributes)
+	dst := rtest.TempDir(t)
+	res := NewRestorer(repo, sn, Options{Exact: true})
+	var errs []string
+	res.Error = func(location string, err error) error {
+		errs = append(errs, location)
+		rtest.Assert(t, strings.Contains(err.Error(), "SELinux label") && strings.Contains(err.Error(), filepath.Join(dst, location)),
+			"%v: %v", location, err)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := res.RestoreTo(ctx, dst)
+	rtest.OK(t, err)
+	sep := string(filepath.Separator)
+	rtest.Equals(t, []string{sep + "f", sep + "g"}, errs)
 }

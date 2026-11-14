@@ -368,13 +368,17 @@ func (res *Restorer) traverseTreeInner(ctx context.Context, target, location str
 }
 
 func (res *Restorer) restoreNodeTo(node *data.Node, target, location string) error {
-	// BackOtter: under --exact, a special file that is already the same (a
-	// symbolic link to the same target) stays, and so stays shared.
+	// BackOtter: flags that refuse removal or new metadata come off
+	// first, where the node says what they are (clearRestrictingFlags),
+	// from a special file kept too (a symlink's uchg on the BSDs); the late
+	// flags pass sets the node's.  Under --exact, a special file that is
+	// already the same (a symbolic link to the same target) stays, and so
+	// stays shared.
+	if !res.opts.DryRun {
+		res.clearRestrictingFlags(node, target)
+	}
 	if !res.opts.DryRun && !res.keptSpecial(node, target) {
 		debug.Log("restoreNode %v %v %v", node.Name, target, location)
-		// BackOtter: flags that refuse removal come off first, where
-		// the node says what they are (clearRestrictingFlags).
-		res.clearRestrictingFlags(node, target)
 		if err := fs.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return errors.Wrap(err, "RemoveNode")
 		}
@@ -410,7 +414,7 @@ func (res *Restorer) restoreNodeMetadataTo(node *data.Node, target, location str
 		debug.Log("node.RestoreMetadata(%s) error %v", target, err)
 		err = res.warnAboutAll(location, err)
 	}
-	res.removeLabel(node, target, location)
+	err = errors.Join(err, res.removeLabel(node, target))
 	// BackOtter: a node without a project ID in a snapshot from BackOtter
 	// had project ID 0; in another, the file keeps the one it has (one it
 	// inherited from its directory on bcachefs), as in stock restic.
@@ -612,14 +616,9 @@ func (res *Restorer) warnAbout(location string, err error) {
 	var unsupported *fs.UnsupportedError
 	var sid *fs.SIDWarning
 	var malformed *data.MalformedAttributeError
-	var label *labelError
 	var key, text, msg string
 	counted := false
 	switch {
-	case errors.As(err, &label):
-		text = "SELinux labels the snapshot hasn't got not removed"
-		key, counted = text, true
-		msg = fmt.Sprintf("%v: %v: %v", location, text, label.err)
 	case errors.As(err, &unsupported):
 		text = fmt.Sprintf("%v", unsupported.Attr)
 		if unsupported.Bits != 0 {

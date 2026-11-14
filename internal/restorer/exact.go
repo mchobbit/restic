@@ -165,8 +165,12 @@ func relBelow(dir, path string) (string, bool) {
 	return rel, true
 }
 
-// breakHardLink is fs.BreakHardLink, replaced by tests.
-var breakHardLink = fs.BreakHardLink
+// breakHardLink and removeSELinuxLabel are fs.BreakHardLink and
+// fs.RemoveSELinuxLabel, replaced by tests.
+var (
+	breakHardLink      = fs.BreakHardLink
+	removeSELinuxLabel = fs.RemoveSELinuxLabel
+)
 
 // sharedFile tells whether target is a regular file with other names, which
 // under --exact gets a name of its own before the restore writes to it
@@ -441,35 +445,24 @@ func sameGenericAttributes(a, b map[data.GenericAttributeType]json.RawMessage) b
 	return true
 }
 
-// labelError is RemoveSELinuxLabel's error under --exact, a warning once,
-// with the number of files.
-type labelError struct {
-	err error
-}
-
-func (e *labelError) Error() string {
-	return e.err.Error()
-}
-
-func (e *labelError) Unwrap() error {
-	return e.err
-}
-
 // removeLabel removes, under --exact, the SELinux label of target where its
 // node has none and the label is selected for the restore: a btrfs snapshot
 // made exact inherits its base's labels, and the snapshot restored may have
 // none (Tumbleweed's snapper snapshots).  Elsewhere a label stays, as
-// before.
-func (res *Restorer) removeLabel(node *data.Node, target, location string) {
+// before.  A file system without extended attributes, or a file without a
+// label, is nothing to do; any other failure (EACCES where SELinux is
+// enforced) is the file's error (S10).
+func (res *Restorer) removeLabel(node *data.Node, target string) error {
 	if !res.opts.Exact || !res.XattrSelectFilter(selinuxLabel) {
-		return
+		return nil
 	}
 	for _, attr := range node.ExtendedAttributes {
 		if attr.Name == selinuxLabel {
-			return
+			return nil
 		}
 	}
-	if err := fs.RemoveSELinuxLabel(target); err != nil {
-		res.warnAbout(location, &labelError{err})
+	if err := removeSELinuxLabel(target); err != nil {
+		return fmt.Errorf("SELinux label the snapshot hasn't got not removed: %w", err)
 	}
+	return nil
 }
