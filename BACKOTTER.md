@@ -539,23 +539,32 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     (rustic-bko: `--verify-existing`), and a file of the same size and
     mtime with other contents is fixed;
   - an existing regular file with more than one link is first replaced by
-    a reflink clone of itself (`FICLONE` to `.bko-exact-NAME` in its
-    directory, renamed over it), or removed where the file system can't
-    clone, so no write or metadata change reaches its other names; the
-    second pass then makes the snapshot's links, and a name that already
-    is the file stays;
+    a reflink clone of itself (`FICLONE` into a new temporary file in its
+    directory, `.bko-exact-` and random digits, made `O_EXCL`, renamed
+    over it), or removed where the file system can't clone, so no write
+    or metadata change reaches its other names; the second pass then
+    makes the snapshot's links.  Not a hard-link group whose names in the
+    target are already exactly the snapshot's and whose contents match:
+    one file, with a link for each name the restore has for it and no
+    more (none outside the target).  It stays, inode and all.  A file
+    whose link can't be broken is an error (exit 1) and is left as it is,
+    contents, holes and metadata, and the snapshot's other names for it
+    aren't linked to it (an error each);
   - an entry whose metadata already matches is left untouched: what a
     backup with real atimes would record for it now (`ToNode`) is its node,
     but for what a restore doesn't set (change time, inode, device, link
     count, owner names, contents) and the owner's IDs when not root; with
     `--ownership-by-name` as root nothing matches.  So an exact restore
-    over a matching tree moves no ctime (but for a symlink's atime on a
-    mount with atimes, which reading it moves, and for hard-linked files,
-    whose links are broken and made again);
+    over a matching tree moves no ctime, hard-linked files' included (but
+    for a symlink's atime on a mount with atimes, which reading it moves);
   - a symlink to the same target, a FIFO and the same device stay;
   - a restricting flag comes off first (as for every restore over a file,
-    above) and goes back with the late flags if the node has it;
-  - an SELinux label the node lacks is removed (only under `--exact`);
+    above; from a kept special file too, a symlink's `uchg` on the BSDs)
+    and goes back with the late flags if the node has it;
+  - an SELinux label the node lacks is removed (only under `--exact`); a
+    removal that fails but for a file system without extended attributes
+    (`ENOTSUP`) or a file without the label (`ENODATA`), such as `EACCES`
+    where SELinux is enforced, is an error for that file (S10);
   - the target gets the subfolder's own metadata, whatever it holds.
 
   `--clone-from PATH=DIR` (only with `--exact`): before the restore, the
@@ -565,14 +574,38 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   first in depth-first name order winning, but none at or below the
   target when that is inside `DIR`.  A file the restore would write whose
   content is offered, and that takes no flag or XFS option before its
-  data (no-copy-on-write), is cloned whole and given its metadata after; a
-  clone that fails writes the file (whole, if the clone emptied it first).
-  A file is never cloned onto itself, nor onto one with other names.  Only
-  Linux clones (`unix.IoctlFileClone`); elsewhere every clone fails and
-  the file is written, and `--exact` breaks a hard link by removing the
-  name.  `--target-metadata` gives the target the subfolder's metadata
+  data (no-copy-on-write), is cloned whole and given its metadata after.
+  The clone goes into a new temporary file in the file's directory, as
+  above, renamed over it, so a clone that fails leaves the file as it
+  was, for the restore to write what differs (sparse if it is new).  The
+  source is opened `O_NOFOLLOW|O_NONBLOCK` and checked with `fstat` (S11).
+  A file is never cloned onto itself.  Only Linux clones
+  (`unix.IoctlFileClone`); elsewhere nothing is tried, the file is
+  written, and `--exact` breaks a hard link by removing the name.  `--target-metadata` gives the target the subfolder's metadata
   even when it isn't fresh (below).  bko-holt greps `restore --help` for
   `--exact` and `--target-metadata`.
+
+  Known limits: breaking a link clears the shared file's restricting
+  flags (`i`/`a`, `schg`/`uchg`) first, so the names outside the target
+  lose them; a kept special file with more than one link (a FIFO, a
+  device) gets its metadata in place, which its other names see; a clone
+  source is trusted on its size (`DIR` must be unchanged since it was
+  restored), and the guard against cloning from the target goes by path,
+  so it misses a bind mount of the target, and `DIR` inside the target.
+
+  0.19.1+backotter.8 fixed, after a review of .7: a fixed temporary name
+  (`.bko-exact-NAME`, opened without `O_EXCL`) that truncated and renamed
+  over the file a snapshot entry of that name in the same directory, and
+  left it holding zeros, with no error; a restore that went on with a
+  file whose link it couldn't break, and gave the shared file its holes
+  and metadata; a clone that emptied an existing file before failing
+  (every one, off Linux or without reflinks), losing the blobs that
+  matched, and made a new file not sparse; a kept special file on the
+  BSDs refusing its metadata for its `uchg`; a failed label removal that
+  was only a warning; hard-link groups broken and made again on every
+  run; clone sources opened without `O_NONBLOCK`.  rustic-bko
+  (0.13.0+backotter.12) still has all but the special file's flags and
+  the label (a per-file warning there, counted under `--strict-exit`).
 - The version reads `X.Y.Z+backotter.N`, so `restic version` and every
   snapshot's program version say which build made it.
 

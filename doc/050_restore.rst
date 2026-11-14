@@ -181,14 +181,17 @@ btrfs snapshot of a tree restored before):
 * an existing file with other names (hard links) first gets a name of its own, a
   reflink clone of itself where the file system can (Linux's ``FICLONE``), else
   nothing (it is removed, and written whole), so that no write reaches the other
-  names; the snapshot's own hard links are then made, and kept where they are;
+  names; the snapshot's own hard links are then made. A hard-linked file whose
+  names in the target are already exactly the snapshot's, with its contents, is
+  left as it is, inode and all. A file whose link can't be broken is an error,
+  and is left as it is;
 * an entry whose metadata (owner, mode, times, extended attributes, ACLs, flags)
   already matches is left untouched, so an exact restore over a matching tree
   moves no change time; a symbolic link to the same target, a FIFO or the same
   device stays; a flag that refuses changes (immutable, append-only) comes off
   first and goes back if the node has it;
 * an SELinux label that the node hasn't got is removed (elsewhere restic leaves
-  it);
+  it); a label that can't be removed is an error;
 * the target itself gets the subfolder's own metadata when restoring
   ``<snapshot>:<subfolder>``.
 
@@ -196,9 +199,10 @@ btrfs snapshot of a tree restored before):
 ``PATH`` and takes every regular file there that ``DIR`` holds, restored and
 unchanged since; a file the restore would write whose contents (the list of its
 blobs) one of those has is cloned whole from it (``FICLONE``) and then given its own
-metadata. A clone that fails falls back to writing. Nothing at or below the target
-is cloned from, and no file onto itself. Only Linux clones; elsewhere every file is
-written.
+metadata. The clone is made in a new temporary file and renamed over the file, so
+a clone that fails leaves it as it was, and the restore writes what differs.
+Nothing at or below the target is cloned from, and no file onto itself. Only Linux
+clones; elsewhere every file is written.
 
 ``--target-metadata`` gives the target the subfolder's own metadata, set last, even
 when it isn't empty. Without it (and without ``--exact``) the target gets it only
