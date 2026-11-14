@@ -184,14 +184,18 @@ btrfs snapshot of a tree restored before):
   names; the snapshot's own hard links are then made. A hard-linked file whose
   names in the target are already exactly the snapshot's, with its contents, is
   left as it is, inode and all. A file whose link can't be broken is an error,
-  and is left as it is;
+  and is left as it is, flags included;
 * an entry whose metadata (owner, mode, times, extended attributes, ACLs, flags)
   already matches is left untouched, so an exact restore over a matching tree
-  moves no change time; a symbolic link to the same target, a FIFO or the same
-  device stays; a flag that refuses changes (immutable, append-only) comes off
-  first and goes back if the node has it;
+  moves no change time (but on the BSDs, which have no ``O_NOATIME``, on a mount
+  with atimes the restore's own reads move atimes, which it sets back: mount
+  such a target ``noatime``); a symbolic link to the same target, a FIFO or the
+  same device stays; a flag that refuses changes (immutable, append-only) comes
+  off only from what the restore changes, and goes back if the node has it;
 * an SELinux label that the node hasn't got is removed (elsewhere restic leaves
-  it); a label that can't be removed is an error;
+  it); a label that can't be removed is an error, and the labels SELinux refuses
+  to remove (wherever it is active) are one error for the whole restore, with
+  their count;
 * the target itself gets the subfolder's own metadata when restoring
   ``<snapshot>:<subfolder>``.
 

@@ -548,23 +548,47 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     one file, with a link for each name the restore has for it and no
     more (none outside the target).  It stays, inode and all.  A file
     whose link can't be broken is an error (exit 1) and is left as it is,
-    contents, holes and metadata, and the snapshot's other names for it
-    aren't linked to it (an error each);
+    contents, holes, metadata and flags (the restricting flags that came
+    off for the break go back on), and the snapshot's other names for it
+    aren't linked to it (an error each).  A clone that fails and can't
+    remove its temporary file leaves the file as it is too, with an error
+    naming the temporary file;
   - an entry whose metadata already matches is left untouched: what a
     backup with real atimes would record for it now (`ToNode`) is its node,
     but for what a restore doesn't set (change time, inode, device, link
-    count, owner names, contents) and the owner's IDs when not root; with
-    `--ownership-by-name` as root nothing matches.  So an exact restore
-    over a matching tree moves no ctime, hard-linked files' included (but
-    for a symlink's atime on a mount with atimes, which reading it moves);
+    count, owner names, contents, holes: `unix.sparse`) and the owner's
+    IDs when not root; with `--ownership-by-name` as root nothing matches.
+    A generic attribute the node lacks counts only in a snapshot from
+    BackOtter (where it was none); in another it is unknown, and left as
+    the file has it.  A birth time counts only where both have one:
+    FreeBSD and NetBSD record one for every file, which a node from
+    elsewhere lacks, and since they can only lower a birth time (above),
+    one at or before both the node's and its mtime is what a restore would
+    leave.  So an exact restore over a matching tree moves no ctime,
+    hard-linked files' included, nor its restricting flags;
+  - but on a mount with atimes where there is no `O_NOATIME` (the BSDs:
+    UFS, NetBSD's FFS as installed; FreeBSD installs ZFS `atime=off`), the
+    restore's own reads move atimes: each file's when its contents are
+    compared, each directory's when it is listed (`--delete`), a
+    symlink's when it is read.  The restore sets them back, which moves
+    their ctimes.  Mount such a target `noatime` to keep them (Linux reads
+    with `O_NOATIME`, which root and the owner have);
   - a symlink to the same target, a FIFO and the same device stay;
-  - a restricting flag comes off first (as for every restore over a file,
-    above; from a kept special file too, a symlink's `uchg` on the BSDs)
-    and goes back with the late flags if the node has it;
+  - a restricting flag comes off only for what the restore changes (as
+    for every restore over a file, above): before a file is written, its
+    link broken, its holes filled or its metadata set, and before a
+    special file is replaced or given metadata (a kept symlink's `uchg`
+    on the BSDs); one the snapshot's other names will be linked to loses
+    it at once.  It goes back with the late flags if the node has it;
   - an SELinux label the node lacks is removed (only under `--exact`); a
     removal that fails but for a file system without extended attributes
-    (`ENOTSUP`) or a file without the label (`ENODATA`), such as `EACCES`
-    where SELinux is enforced, is an error for that file (S10);
+    (`ENOTSUP`) or a file without the label (`ENODATA`) is an error
+    (S10).  Wherever SELinux is active, permissive too, the kernel refuses
+    to remove a label (`EACCES`), root's too, so a snapshot without labels
+    would give one error per file: those refusals are one error for the
+    whole restore, at the first file, with their count (`SELinux labels
+    the snapshot hasn't got not removed: N files in all, the first: ...`),
+    and the restore exits 1; any other failure is the file's error;
   - the target gets the subfolder's own metadata, whatever it holds.
 
   `--clone-from PATH=DIR` (only with `--exact`): before the restore, the
@@ -577,7 +601,8 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   data (no-copy-on-write), is cloned whole and given its metadata after.
   The clone goes into a new temporary file in the file's directory, as
   above, renamed over it, so a clone that fails leaves the file as it
-  was, for the restore to write what differs (sparse if it is new).  The
+  was, for the restore to write what differs (sparse if it is new); one
+  whose temporary file can't be removed is a warning naming it.  The
   source is opened `O_NOFOLLOW|O_NONBLOCK` and checked with `fstat` (S11).
   A file is never cloned onto itself.  Only Linux clones
   (`unix.IoctlFileClone`); elsewhere nothing is tried, the file is
@@ -585,9 +610,7 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   even when it isn't fresh (below).  bko-holt greps `restore --help` for
   `--exact` and `--target-metadata`.
 
-  Known limits: breaking a link clears the shared file's restricting
-  flags (`i`/`a`, `schg`/`uchg`) first, so the names outside the target
-  lose them; a kept special file with more than one link (a FIFO, a
+  Known limits: a kept special file with more than one link (a FIFO, a
   device) gets its metadata in place, which its other names see; a clone
   source is trusted on its size (`DIR` must be unchanged since it was
   restored), and the guard against cloning from the target goes by path,
@@ -606,6 +629,24 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   run; clone sources opened without `O_NONBLOCK`.  rustic-bko
   (0.13.0+backotter.12) still has all but the special file's flags and
   the label (a per-file warning there, counted under `--strict-exit`).
+
+  0.19.1+backotter.9 fixed: on FreeBSD and NetBSD every entry of a
+  snapshot not from there (or a stock one) failing to match for the birth
+  time a backup there records, so that a second `--exact` run rewrote
+  every file's metadata (`lchown`, `utimensat`, `chmod`) and moved its
+  ctime, kept hard-link groups' included; a generic attribute a stock
+  snapshot's node lacks (flags, ACLs) doing the same; a node's
+  `unix.sparse` doing the same where the file has none (written dense
+  over an existing one); restricting flags cleared, and so set again
+  with the late flags, on every file and kept special file whose
+  contents and metadata matched, moving its ctime; a file whose link
+  couldn't be broken losing its restricting flags for good, with its
+  other names; a clone's temporary file left behind with nothing said
+  (debug log only); one `security.selinux` error per file where SELinux
+  is active.  And, from stock restic, a symlink in the way of a file on
+  FreeBSD and DragonFly (`EMLINK` for `O_NOFOLLOW`, not `ELOOP`) and
+  NetBSD (`EFTYPE`) being an error, not replaced
+  (`fs.IsNotFollowed`).
 - The version reads `X.Y.Z+backotter.N`, so `restic version` and every
   snapshot's program version say which build made it.
 
