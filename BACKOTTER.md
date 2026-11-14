@@ -211,8 +211,8 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   FAT"), with the number of files.  So do XFS options (`linux.xfs_options`):
   a directory's go on in that last pass, so the entries the restore makes
   in it inherit nothing (each has its own node); one that was there (an
-  earlier restore's), the target itself too, loses its options before they
-  go in, and gets back in the last pass its node's, or those it had where
+  earlier restore's), the target itself too, loses its options before the
+  first entry the restore makes, removes or renames in it, and gets back in the last pass its node's, or those it had where
   its node has none (the target, which keeps its own metadata, those it
   had).  One the last pass doesn't get to (the restore stops early: an
   error, cancelled; or `--delete` can't empty it) gets back those it had,
@@ -328,9 +328,19 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   the node's flags: the node has them, or the snapshot is from BackOtter
   (where a node without them had none).  A node without flags in another
   snapshot leaves the file's flags alone, and the restore fails for it
-  ("operation not permitted"), as stock restic does.  `--delete` never
-  clears flags: a protected file it would remove stays, with the error, as
-  in stock restic.  The flags cleared: on FreeBSD immutable, append-only and undeletable, the owner's and
+  ("operation not permitted"), as stock restic does.  A directory that was
+  there loses them only once the restore changes it: before it makes,
+  removes or renames an entry in it, or gives it its metadata.  A file
+  whose name the restore removes or renames another over (replacing it,
+  linking over it, `--exact` breaking its hard link; without `--exact`, one
+  with other names, which the file restorer replaces by a new one) is held
+  open (`O_RDONLY|O_NOFOLLOW|O_NONBLOCK`) from before its flags come off,
+  and they go back on it through that descriptor once the name is gone
+  (`fchflags(2)` on the BSDs, the ioctls below on Linux): its other names,
+  outside the target too, keep them.  `--delete` never clears flags, under
+  `--exact` too: a protected file it would remove stays, with the error,
+  as in stock restic (the directory it is removed from loses its own, as
+  for any change).  The flags cleared: on FreeBSD immutable, append-only and undeletable, the owner's and
   the system's (`uchg`, `uappnd`, `uunlnk`, `schg`, `sappnd`, `sunlnk`), and
   ZFS's DOS read-only (`urdonly`), which refuses writes too; on NetBSD and
   OpenBSD `uchg`, `uappnd`, `schg`, `sappnd`; on DragonFly those and
@@ -576,10 +586,14 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   - a symlink to the same target, a FIFO and the same device stay;
   - a restricting flag comes off only for what the restore changes (as
     for every restore over a file, above): before a file is written, its
-    link broken, its holes filled or its metadata set, and before a
-    special file is replaced or given metadata (a kept symlink's `uchg`
-    on the BSDs); one the snapshot's other names will be linked to loses
-    it at once.  It goes back with the late flags if the node has it;
+    link broken, its holes filled or its metadata set, before a special
+    file is replaced or given metadata (a kept symlink's `uchg` on the
+    BSDs), and before an entry is made, removed or renamed in a
+    directory, or the directory's metadata set, so an immutable directory
+    whose entries and metadata match keeps it, and its ctime; one the snapshot's other names will be
+    linked to loses it at once.  It goes back with the late flags if the
+    node has it, and on the old file, which the names outside the target
+    keep, as soon as the link is broken (above);
   - an SELinux label the node lacks is removed (only under `--exact`); a
     removal that fails but for a file system without extended attributes
     (`ENOTSUP`) or a file without the label (`ENODATA`) is an error
@@ -588,7 +602,8 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     would give one error per file: those refusals are one error for the
     whole restore, at the first file, with their count (`SELinux labels
     the snapshot hasn't got not removed: N files in all, the first: ...`),
-    and the restore exits 1; any other failure is the file's error;
+    and the restore exits 1; any other failure, `EPERM` too, is the file's
+    error;
   - the target gets the subfolder's own metadata, whatever it holds.
 
   `--clone-from PATH=DIR` (only with `--exact`): before the restore, the
@@ -615,6 +630,16 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   source is trusted on its size (`DIR` must be unchanged since it was
   restored), and the guard against cloning from the target goes by path,
   so it misses a bind mount of the target, and `DIR` inside the target.
+  Restricting flags that came off stay off when the restore stops after
+  (an interrupt, a fatal error) before the late pass sets them; a re-run
+  sets them.  On Linux a clear that fails after `FS_IOC_FSSETXATTR`, at
+  the second `FS_IOC_GETFLAGS` or the `FS_IOC_SETFLAGS`, reports nothing
+  cleared, so nothing is put back on a file left shared or the other
+  names of one replaced.  A hard-linked symlink's flags on the BSDs (it
+  can't be held open) are put back by path, which its other names don't
+  get once that name is gone.  On UFS and FFS mounted with atimes the
+  BSD tests that a second `--exact` run moves no ctime compare inodes
+  alone (the restore's own reads move atimes, above).
 
   0.19.1+backotter.8 fixed, after a review of .7: a fixed temporary name
   (`.bko-exact-NAME`, opened without `O_EXCL`) that truncated and renamed
@@ -647,6 +672,20 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   FreeBSD and DragonFly (`EMLINK` for `O_NOFOLLOW`, not `ELOOP`) and
   NetBSD (`EFTYPE`) being an error, not replaced
   (`fs.IsNotFollowed`).
+
+  0.19.1+backotter.10 fixed: a file the restore replaced losing its
+  restricting flags on its other names, outside the target too, for good:
+  one whose hard link `--exact` broke, and without `--exact` one with
+  other names, which the file restorer replaces, one linked over, or one
+  in the way of another type of file (the flags are put back on the old
+  file through a descriptor held open); so too an unexpected name of such
+  a file that `--delete` then removed under `--exact`, though `--delete`
+  never clears flags (it now stays, with the error); every existing
+  directory losing its restricting flags (and on XFS its options) as the
+  restore entered it, so that under `--exact` an immutable directory whose
+  entries and metadata matched was given its metadata and flags again,
+  moving its ctime each run; and an `EPERM` from removing a label folded
+  into the once-per-restore SELinux error, which is `EACCES`'s alone.
 - The version reads `X.Y.Z+backotter.N`, so `restic version` and every
   snapshot's program version say which build made it.
 

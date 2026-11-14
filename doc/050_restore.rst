@@ -191,7 +191,10 @@ btrfs snapshot of a tree restored before):
   with atimes the restore's own reads move atimes, which it sets back: mount
   such a target ``noatime``); a symbolic link to the same target, a FIFO or the
   same device stays; a flag that refuses changes (immutable, append-only) comes
-  off only from what the restore changes, and goes back if the node has it;
+  off only from what the restore changes (a directory once an entry is made,
+  removed or renamed in it), and goes back if the node has it; a file whose
+  hard link is broken gets its flags back on the names it keeps, outside the
+  target too;
 * an SELinux label that the node hasn't got is removed (elsewhere restic leaves
   it); a label that can't be removed is an error, and the labels SELinux refuses
   to remove (wherever it is active) are one error for the whole restore, with
