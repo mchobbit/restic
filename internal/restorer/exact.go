@@ -23,6 +23,7 @@ import (
 
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/debug"
+	"github.com/restic/restic/internal/errors"
 	"github.com/restic/restic/internal/fs"
 	"github.com/restic/restic/internal/restic"
 )
@@ -187,12 +188,16 @@ func sharedFile(target string) bool {
 // hard links the snapshot has.  Its restricting flags come off first, where
 // the node says what they are, for the rename or removal.  It tells whether
 // target is gone (removed where the file system can't clone), to be written
-// whole.  After an error target is still shared: the restore leaves it
+// whole.  After an error target is still shared, and gets the restricting
+// flags it had back, which are its other names' too: the restore leaves it
 // alone (markUnbroken).
 func (res *Restorer) breakLinkForExact(node *data.Node, target string) (removed bool, err error) {
-	res.clearRestrictingFlags(node, target)
+	putBack := res.clearRestrictingFlags(node, target)
 	cloned, err := breakHardLink(target)
 	if err != nil {
+		if perr := putBack(); perr != nil {
+			err = errors.Join(err, fmt.Errorf("its restricting flags not set back: %w", perr))
+		}
 		return false, fmt.Errorf("left as it is, its hard link not broken: %w", err)
 	}
 	debug.Log("hard link of %v broken, cloned: %v", target, cloned)
@@ -267,7 +272,8 @@ func (res *Restorer) cloneOK(node *data.Node, location string) bool {
 // cloneFromSources clones the contents of the file node at target, which the
 // restore would write, from a file restored elsewhere that has them
 // (CloneSources), if any, and tells whether it did.  A clone that fails
-// leaves target as it was (fs.CloneFile), for the restore to write.
+// leaves target as it was (fs.CloneFile), for the restore to write; one that
+// left its temporary file in the target says so, in a warning naming it.
 func (res *Restorer) cloneFromSources(node *data.Node, target, location string) bool {
 	if !res.opts.Exact || res.opts.DryRun {
 		return false
@@ -278,6 +284,10 @@ func (res *Restorer) cloneFromSources(node *data.Node, target, location string) 
 	}
 	if err := fs.CloneFile(src, target, int64(node.Size)); err != nil {
 		debug.Log("%v not cloned from %v: %v", target, src, err)
+		var left *fs.TempFileLeftError
+		if errors.As(err, &left) {
+			res.warn(fmt.Sprintf("%v: not cloned from %v, and its clone's %v", location, src, left))
+		}
 		return false
 	}
 	res.clonedFiles++
@@ -344,7 +354,7 @@ func (res *Restorer) metadataMatches(node *data.Node, target string) bool {
 		return false
 	}
 	now, ok := nodeNow(target)
-	return ok && sameMetadata(now, node, owner, res.XattrSelectFilter)
+	return ok && sameMetadata(now, node, owner, res.sn.FromBackOtter(), res.XattrSelectFilter)
 }
 
 // nodeNow returns what a backup with real access times would record for
@@ -368,10 +378,12 @@ func nodeNow(target string) (*data.Node, bool) {
 // has node's metadata, as a restore sets it: its type, mode, times (the
 // mtime in place of a missing atime; none when node has no mtime), owner's
 // IDs when owner, size (a regular file's), symlink target or device, those
-// extended attributes selected for the restore, and generic attributes.
-// Not what a restore doesn't set: the change time, the inode, the device,
-// the link count, the owner's names, the contents (verified apart).
-func sameMetadata(now, node *data.Node, owner bool, xattrSelected func(string) bool) bool {
+// extended attributes selected for the restore, and generic attributes, as
+// sameGenericAttributes compares them for a snapshot from BackOtter or not
+// (fromBackOtter).  Not what a restore doesn't set: the change time, the
+// inode, the device, the link count, the owner's names, the contents
+// (verified apart).
+func sameMetadata(now, node *data.Node, owner, fromBackOtter bool, xattrSelected func(string) bool) bool {
 	if now.Type != node.Type || now.Mode != node.Mode {
 		return false
 	}
@@ -402,7 +414,7 @@ func sameMetadata(now, node *data.Node, owner bool, xattrSelected func(string) b
 		}
 	}
 	return sameXattrs(now.ExtendedAttributes, node.ExtendedAttributes, xattrSelected) &&
-		sameGenericAttributes(now.GenericAttributes, node.GenericAttributes)
+		sameGenericAttributes(now, node, fromBackOtter)
 }
 
 // sameXattrs tells whether a and b hold the same extended attributes of
@@ -423,26 +435,53 @@ func sameXattrs(a, b []data.ExtendedAttribute, selected func(string) bool) bool 
 	})
 }
 
-// sameGenericAttributes tells whether a and b hold the same generic
-// attributes, with the same values, however their JSON is spaced.
-func sameGenericAttributes(a, b map[data.GenericAttributeType]json.RawMessage) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for name, va := range a {
-		vb, ok := b[name]
-		if !ok {
+// sameGenericAttributes tells whether now, what a backup would record for a
+// file, holds node's generic attributes as a restore leaves them, with the
+// same values, however their JSON is spaced.  Not those a restore doesn't
+// set: unix.sparse (the holes, which go with the contents: metadataOnly
+// fills them), the birth time, compared as a restore can set it
+// (fs.SameBirthTime: on FreeBSD and NetBSD a backup records one for every
+// file, which a node from elsewhere hasn't got), nor, unless the snapshot is
+// from BackOtter (fromBackOtter), one that node hasn't got: that is
+// unknown, and the restore leaves what the file has.
+func sameGenericAttributes(now, node *data.Node, fromBackOtter bool) bool {
+	for name := range node.GenericAttributes {
+		if _, ok := now.GenericAttributes[name]; !ok && !skippedGenericAttribute(name) {
 			return false
 		}
-		if bytes.Equal(va, vb) {
+	}
+	for name, vnow := range now.GenericAttributes {
+		if skippedGenericAttribute(name) {
 			continue
 		}
-		var ca, cb bytes.Buffer
-		if json.Compact(&ca, va) != nil || json.Compact(&cb, vb) != nil || !bytes.Equal(ca.Bytes(), cb.Bytes()) {
+		vnode, ok := node.GenericAttributes[name]
+		if !ok {
+			if fromBackOtter {
+				return false
+			}
+			continue
+		}
+		if !sameJSON(vnow, vnode) {
 			return false
 		}
 	}
-	return true
+	return fs.SameBirthTime(now, node)
+}
+
+// skippedGenericAttribute tells whether sameGenericAttributes leaves the
+// generic attribute name out, or compares it apart: unix.sparse and
+// unix.birthtime.
+func skippedGenericAttribute(name data.GenericAttributeType) bool {
+	return name == data.TypeUnixSparse || name == data.TypeUnixBirthTime
+}
+
+// sameJSON tells whether a and b are the same JSON, however spaced.
+func sameJSON(a, b json.RawMessage) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	var ca, cb bytes.Buffer
+	return json.Compact(&ca, a) == nil && json.Compact(&cb, b) == nil && bytes.Equal(ca.Bytes(), cb.Bytes())
 }
 
 // removeLabel removes, under --exact, the SELinux label of target where its
@@ -450,9 +489,13 @@ func sameGenericAttributes(a, b map[data.GenericAttributeType]json.RawMessage) b
 // made exact inherits its base's labels, and the snapshot restored may have
 // none (Tumbleweed's snapper snapshots).  Elsewhere a label stays, as
 // before.  A file system without extended attributes, or a file without a
-// label, is nothing to do; any other failure (EACCES where SELinux is
-// enforced) is the file's error (S10).
-func (res *Restorer) removeLabel(node *data.Node, target string) error {
+// label, is nothing to do; any other failure is an error (S10).  Wherever
+// SELinux is active, enforcing or permissive, the kernel refuses to remove
+// a label (EACCES), root too, and would for every file of such a snapshot:
+// those refusals are one error for the whole restore (labelsKept,
+// reportLabelsKept), naming the first file and how many there were; any
+// other failure is the file's.
+func (res *Restorer) removeLabel(node *data.Node, target, location string) error {
 	if !res.opts.Exact || !res.XattrSelectFilter(selinuxLabel) {
 		return nil
 	}
@@ -461,8 +504,35 @@ func (res *Restorer) removeLabel(node *data.Node, target string) error {
 			return nil
 		}
 	}
-	if err := removeSELinuxLabel(target); err != nil {
-		return fmt.Errorf("SELinux label the snapshot hasn't got not removed: %w", err)
+	err := removeSELinuxLabel(target)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, os.ErrPermission):
+		if res.labelsKept.count == 0 {
+			res.labelsKept.first, res.labelsKept.err = location, err
+		}
+		res.labelsKept.count++
+		return nil
 	}
-	return nil
+	return fmt.Errorf("SELinux label the snapshot hasn't got not removed: %w", err)
+}
+
+// labelsKept are the SELinux labels removeLabel was refused to remove: how
+// many, and the first file's location and error.
+type labelsKept struct {
+	count int
+	first string
+	err   error
+}
+
+// reportLabelsKept reports the SELinux labels removeLabel was refused to
+// remove, if any, as one error, at the first file's location.
+func (res *Restorer) reportLabelsKept() error {
+	kept := res.labelsKept
+	res.labelsKept = labelsKept{}
+	if kept.count == 0 {
+		return nil
+	}
+	return res.sanitizeError(kept.first, fmt.Errorf("SELinux labels the snapshot hasn't got not removed: %d files in all, the first: %w", kept.count, kept.err))
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -42,31 +43,56 @@ func TestSameMetadataIgnoresWhatARestoreCantSet(t *testing.T) {
 	b.Inode, b.DeviceID, b.Links = 7, 9, 2
 	b.User, b.Group = "root", "root"
 	b.Content = restic.IDs{restic.NewRandomID()}
-	rtest.Assert(t, sameMetadata(a, b, true, all), "differences a restore doesn't set")
+	rtest.Assert(t, sameMetadata(a, b, true, true, all), "differences a restore doesn't set")
 
 	b.UID = 1
-	rtest.Assert(t, !sameMetadata(a, b, true, all), "another owner, with owners")
-	rtest.Assert(t, sameMetadata(a, b, false, all), "another owner, without owners")
+	rtest.Assert(t, !sameMetadata(a, b, true, true, all), "another owner, with owners")
+	rtest.Assert(t, sameMetadata(a, b, false, true, all), "another owner, without owners")
 
 	// an attribute not restored isn't compared
 	c := exactTestNode(0o644, "security.selinux", "x", "user.a", "1", "user.skip", "1")
-	rtest.Assert(t, sameMetadata(a, c, true, func(name string) bool { return name != "user.skip" }), "an attribute left out")
+	rtest.Assert(t, sameMetadata(a, c, true, true, func(name string) bool { return name != "user.skip" }), "an attribute left out")
 
 	// a node without an atime gets its mtime
 	d, e := exactTestNode(0o644), exactTestNode(0o644)
 	d.AccessTime = d.ModTime
 	e.AccessTime = time.Time{}
-	rtest.Assert(t, sameMetadata(d, e, true, all), "no atime: the mtime")
+	rtest.Assert(t, sameMetadata(d, e, true, true, all), "no atime: the mtime")
 	// and one without an mtime keeps the times it has
 	e.ModTime = time.Time{}
 	d.ModTime = d.ModTime.Add(time.Hour)
-	rtest.Assert(t, sameMetadata(d, e, true, all), "no times")
+	rtest.Assert(t, sameMetadata(d, e, true, true, all), "no times")
 
 	// the same generic attributes, spaced otherwise
 	f, g := exactTestNode(0o644), exactTestNode(0o644)
 	f.GenericAttributes = map[data.GenericAttributeType]json.RawMessage{data.TypeLinuxInodeFlags: json.RawMessage(`{"flags":16}`)}
 	g.GenericAttributes = map[data.GenericAttributeType]json.RawMessage{data.TypeLinuxInodeFlags: json.RawMessage(`{ "flags": 16 }`)}
-	rtest.Assert(t, sameMetadata(f, g, true, all), "generic attributes spaced otherwise")
+	rtest.Assert(t, sameMetadata(f, g, true, true, all), "generic attributes spaced otherwise")
+
+	// holes go with the contents, and a birth time where either has none
+	// isn't set (FreeBSD and NetBSD record one for every file)
+	attrs := func(kv ...string) *data.Node {
+		n := exactTestNode(0o644)
+		n.GenericAttributes = map[data.GenericAttributeType]json.RawMessage{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			n.GenericAttributes[data.GenericAttributeType(kv[i])] = json.RawMessage(kv[i+1])
+		}
+		return n
+	}
+	birth := `"2023-11-14T22:13:20Z"`
+	for _, bko := range []bool{true, false} {
+		rtest.Assert(t, sameMetadata(attrs("unix.sparse", "true"), attrs(), true, bko, all), "holes now")
+		rtest.Assert(t, sameMetadata(attrs(), attrs("unix.sparse", "true"), true, bko, all), "holes in the node")
+		rtest.Assert(t, sameMetadata(attrs("unix.birthtime", birth), attrs(), true, bko, all), "a birth time now")
+		rtest.Assert(t, sameMetadata(attrs(), attrs("unix.birthtime", birth), true, bko, all), "a birth time in the node")
+		rtest.Assert(t, sameMetadata(attrs("unix.birthtime", birth), attrs("unix.birthtime", birth), true, bko, all), "the same birth time")
+	}
+
+	// an attribute a stock snapshot's node hasn't got is unknown, and left
+	// as the file has it; in one from BackOtter it was none
+	flags := attrs(string(data.TypeLinuxInodeFlags), `{"flags":16}`)
+	rtest.Assert(t, sameMetadata(flags, attrs(), true, false, all), "flags now, a stock snapshot")
+	rtest.Assert(t, !sameMetadata(flags, attrs(), true, true, all), "flags now, a snapshot from BackOtter")
 }
 
 // Every difference a restore would set keeps metadata from matching.
@@ -95,13 +121,13 @@ func TestSameMetadataSeesEveryDifference(t *testing.T) {
 	} {
 		b := exactTestNode(0o644, "user.a", "1")
 		test.change(b)
-		rtest.Assert(t, !sameMetadata(a, b, true, all), "%v: matches", test.name)
+		rtest.Assert(t, !sameMetadata(a, b, true, true, all), "%v: matches", test.name)
 	}
 
 	s, u := &data.Node{Type: data.NodeTypeSymlink, LinkTarget: "a"}, &data.Node{Type: data.NodeTypeSymlink, LinkTarget: "b"}
-	rtest.Assert(t, !sameMetadata(s, u, true, all), "symlink targets")
+	rtest.Assert(t, !sameMetadata(s, u, true, true, all), "symlink targets")
 	d, e := &data.Node{Type: data.NodeTypeCharDev, Device: 1}, &data.Node{Type: data.NodeTypeCharDev, Device: 2}
-	rtest.Assert(t, !sameMetadata(d, e, true, all), "devices")
+	rtest.Assert(t, !sameMetadata(d, e, true, true, all), "devices")
 }
 
 func TestCloneSourcesKeepTheFirst(t *testing.T) {
@@ -333,31 +359,47 @@ func TestRestoreExactCloneFrom(t *testing.T) {
 }
 
 // Under --exact an SELinux label the node hasn't got that can't be removed
-// (EACCES where SELinux is enforced) is an error for each file, naming it,
-// so that the restore exits 1 (S10).
+// is an error, so that the restore exits 1 (S10): the kernel's refusal
+// (EACCES wherever SELinux is active, permissive too), which a label-less
+// snapshot meets on every file, is one error for the restore, at the first
+// file, naming it and how many there were; any other failure is an error
+// for each file, naming it.
 func TestRestoreExactLabelNotRemoved(t *testing.T) {
 	defer func(orig func(string) error) { removeSELinuxLabel = orig }(removeSELinuxLabel)
-	removeSELinuxLabel = func(path string) error {
-		return &os.PathError{Op: "removexattr", Path: path, Err: os.ErrPermission}
-	}
 	repo := repository.TestRepository(t)
 	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{
 		"f": File{Data: "f"},
 		"g": File{Data: "g"},
+		"h": File{Data: "h"},
 	}}, noopGetGenericAttributes)
-	dst := rtest.TempDir(t)
-	res := NewRestorer(repo, sn, Options{Exact: true})
-	var errs []string
-	res.Error = func(location string, err error) error {
-		errs = append(errs, location)
-		rtest.Assert(t, strings.Contains(err.Error(), "SELinux label") && strings.Contains(err.Error(), filepath.Join(dst, location)),
-			"%v: %v", location, err)
-		return nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	_, err := res.RestoreTo(ctx, dst)
-	rtest.OK(t, err)
 	sep := string(filepath.Separator)
-	rtest.Equals(t, []string{sep + "f", sep + "g"}, errs)
+	for _, test := range []struct {
+		name   string
+		err    error
+		errors []string
+		says   []string
+	}{
+		{"refused", os.ErrPermission, []string{sep + "f"}, []string{"SELinux labels", "3 files in all", "f: permission denied"}},
+		{"failed", syscall.EIO, []string{sep + "f", sep + "g", sep + "h"}, []string{"SELinux label the snapshot", "input/output error"}},
+	} {
+		removeSELinuxLabel = func(path string) error {
+			return &os.PathError{Op: "removexattr", Path: path, Err: test.err}
+		}
+		dst := rtest.TempDir(t)
+		res := NewRestorer(repo, sn, Options{Exact: true})
+		var errs []string
+		res.Error = func(location string, err error) error {
+			errs = append(errs, location)
+			rtest.Assert(t, strings.Contains(err.Error(), filepath.Join(dst, location)), "%v: %v: %v", test.name, location, err)
+			for _, says := range test.says {
+				rtest.Assert(t, strings.Contains(err.Error(), says), "%v: %v: %v, not %q", test.name, location, err, says)
+			}
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err := res.RestoreTo(ctx, dst)
+		cancel()
+		rtest.OK(t, err)
+		rtest.Equals(t, test.errors, errs, test.name)
+	}
 }

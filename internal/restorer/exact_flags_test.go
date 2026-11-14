@@ -1,0 +1,103 @@
+//go:build linux || freebsd || netbsd || openbsd || dragonfly
+
+package restorer
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/restic/restic/internal/data"
+	"github.com/restic/restic/internal/repository"
+	rtest "github.com/restic/restic/internal/test"
+)
+
+// Under --exact a file whose contents and metadata match keeps its
+// restricting flags (immutable), and so its change time: they come off only
+// for what the restore changes.  A hard-linked file whose names are the
+// snapshot's too.
+func TestRestoreExactKeptImmutable(t *testing.T) {
+	tmp := rtest.TempDir(t)
+	src, dst := filepath.Join(tmp, "src"), filepath.Join(tmp, "dst")
+	names := []string{"imm", "a", "b"}
+	t.Cleanup(func() {
+		for _, dir := range []string{src, dst} {
+			for _, name := range names {
+				clearImmutable(filepath.Join(dir, name))
+			}
+		}
+	})
+	rtest.OK(t, os.Mkdir(src, 0o755))
+	rtest.OK(t, os.WriteFile(filepath.Join(src, "imm"), []byte("immutable"), 0o644))
+	rtest.OK(t, os.WriteFile(filepath.Join(src, "a"), []byte("linked"), 0o644))
+	rtest.OK(t, os.Link(filepath.Join(src, "a"), filepath.Join(src, "b")))
+	old := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	for _, name := range []string{"imm", "a", "."} {
+		rtest.OK(t, os.Chtimes(filepath.Join(src, name), old.Add(-time.Hour), old))
+	}
+	setImmutable(t, filepath.Join(src, "imm"))
+	setImmutable(t, filepath.Join(src, "a"))
+	repo := repository.TestRepository(t)
+	sn, node := exactBackup(t, repo, src)
+	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".9"
+
+	keepAtimes := readsKeepAtimes(t, tmp)
+	var before []string
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			before = inodes(t, dst)
+		}
+		res := NewRestorer(repo, sn, Options{Exact: true})
+		res.TargetNode = node
+		exactRestoreWith(t, res, dst)
+		for _, name := range names {
+			rtest.Assert(t, isImmutable(t, filepath.Join(dst, name)), "restore %d: %v not immutable", i, name)
+		}
+	}
+	after := inodes(t, dst)
+	if !keepAtimes {
+		t.Log("reads move atimes here: comparing inodes alone")
+		before, after = withoutChangeTimes(before), withoutChangeTimes(after)
+	}
+	rtest.Equals(t, strings.Join(before, "\n"), strings.Join(after, "\n"), "an exact restore again")
+}
+
+// Under --exact a file whose hard link can't be broken gets back the
+// restricting flags that came off for the break: they are its other names'
+// too, which keep them.
+func TestRestoreExactUnbrokenLinkKeepsFlags(t *testing.T) {
+	defer func(orig func(string) (bool, error)) { breakHardLink = orig }(breakHardLink)
+	breakHardLink = func(path string) (bool, error) {
+		return false, &os.PathError{Op: "unlink", Path: path, Err: os.ErrPermission}
+	}
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{"f": File{Data: "snapshot"}}}, noopGetGenericAttributes)
+	// one from BackOtter: f had no flags, and so loses those it has
+	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".9"
+	tmp := rtest.TempDir(t)
+	dst, outside := filepath.Join(tmp, "dst"), filepath.Join(tmp, "outside")
+	t.Cleanup(func() { clearImmutable(outside) })
+	rtest.OK(t, os.Mkdir(dst, 0o755))
+	rtest.OK(t, os.WriteFile(outside, []byte("outside"), 0o644))
+	rtest.OK(t, os.Link(outside, filepath.Join(dst, "f")))
+	setImmutable(t, outside)
+
+	res := NewRestorer(repo, sn, Options{Exact: true})
+	var errs []string
+	res.Error = func(location string, err error) error {
+		errs = append(errs, location)
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := res.RestoreTo(ctx, dst)
+	rtest.OK(t, err)
+	rtest.Equals(t, []string{string(filepath.Separator) + "f"}, errs)
+	rtest.Assert(t, isImmutable(t, outside), "the outside name lost its flags")
+	got, err := os.ReadFile(outside)
+	rtest.OK(t, err)
+	rtest.Equals(t, "outside", string(got))
+}

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -65,11 +66,59 @@ func inodes(t *testing.T, dir string) []string {
 	return list
 }
 
+// readsKeepAtimes tells whether reading a file and listing a directory in
+// dir, as the restorer does (fs.SetNoatime, fs.Readdirnames), leave their
+// atimes alone: a mount with noatime, or Linux's O_NOATIME.  On the BSDs,
+// which have no O_NOATIME, a mount with atimes (UFS, NetBSD's FFS as
+// installed) moves them, and --exact sets them back, which moves the
+// change times too.
+func readsKeepAtimes(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, ".atime-probe")
+	rtest.OK(t, os.Mkdir(probe, 0o755))
+	defer func() { _ = os.RemoveAll(probe) }()
+	file := filepath.Join(probe, "f")
+	rtest.OK(t, os.WriteFile(file, []byte("probe"), 0o644))
+	old := time.Date(2001, 9, 9, 1, 46, 40, 0, time.UTC)
+	for _, p := range []string{file, probe} {
+		rtest.OK(t, os.Chtimes(p, old, old.Add(time.Hour)))
+	}
+	// to the end: FreeBSD's UFS moves the atime of a read that reaches it,
+	// and not always of one that doesn't
+	f, err := fs.OpenFile(file, fs.O_RDONLY|fs.O_NOFOLLOW, 0)
+	rtest.OK(t, err)
+	fs.SetNoatime(f)
+	_, err = io.ReadAll(f)
+	rtest.OK(t, err)
+	rtest.OK(t, f.Close())
+	_, err = fs.Readdirnames(fs.Local{}, probe, fs.O_NOFOLLOW)
+	rtest.OK(t, err)
+	for _, p := range []string{file, probe} {
+		fi, err := os.Lstat(p)
+		rtest.OK(t, err)
+		if !fs.ExtendedStat(fi).AccessTime.Equal(old) {
+			return false
+		}
+	}
+	return true
+}
+
+// withoutChangeTimes is a list of inodes' without their change times.
+func withoutChangeTimes(list []string) []string {
+	out := make([]string, len(list))
+	for i, line := range list {
+		out[i] = line[:strings.LastIndexByte(line, ' ')]
+	}
+	return out
+}
+
 // An --exact restore over a tree that already matches changes nothing: no
 // entry's inode or change time moves, the target's either, nor a hard-linked
-// file's, whose names are the snapshot's.  (Not with
-// symlinks on a mount with atimes: reading one moves its atime, which the
-// restore then sets again; TestRestoreExactSymlinks.)
+// file's, whose names are the snapshot's.  On a mount where reading a file
+// or listing a directory moves its atime (readsKeepAtimes) only the inodes
+// stay: the restore's own reads move the atimes, which it sets back.  (Not
+// with symlinks on a mount with atimes either: reading one moves its atime;
+// TestRestoreExactSymlinks.)
 func TestRestoreExactOverAMatchingTree(t *testing.T) {
 	tmp := rtest.TempDir(t)
 	src := filepath.Join(tmp, "src")
@@ -86,6 +135,7 @@ func TestRestoreExactOverAMatchingTree(t *testing.T) {
 	sn, node := exactBackup(t, repo, src)
 
 	dst := filepath.Join(tmp, "dst")
+	keepAtimes := readsKeepAtimes(t, tmp)
 	for i := 0; i < 2; i++ {
 		res := NewRestorer(repo, sn, Options{Exact: true})
 		res.TargetNode = node
@@ -95,7 +145,12 @@ func TestRestoreExactOverAMatchingTree(t *testing.T) {
 		cancel()
 		rtest.OK(t, err)
 		if i == 1 {
-			rtest.Equals(t, strings.Join(before, "\n"), strings.Join(inodes(t, tmp), "\n"), "an exact restore again")
+			after := inodes(t, tmp)
+			if !keepAtimes {
+				t.Log("reads move atimes here: comparing inodes alone")
+				before, after = withoutChangeTimes(before), withoutChangeTimes(after)
+			}
+			rtest.Equals(t, strings.Join(before, "\n"), strings.Join(after, "\n"), "an exact restore again")
 		}
 	}
 	fi, err := os.Lstat(dst)

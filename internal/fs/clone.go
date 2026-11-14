@@ -52,7 +52,9 @@ func CloneFile(src, dst string, size int64) error {
 // system can't clone, nothing: path is removed, for the restore to write
 // whole.  The other names keep the old file.  It tells whether path is a
 // clone.  The clone's metadata is a new file's; the restorer sets the
-// node's after.  As in rustic-bko (exact::break_link).
+// node's after.  A clone that failed and left its temporary file
+// (TempFileLeftError) is an error, and path stays as it is.  As in
+// rustic-bko (exact::break_link).
 func BreakHardLink(path string) (cloned bool, err error) {
 	if cloneSupported {
 		err := func() error {
@@ -65,6 +67,10 @@ func BreakHardLink(path string) (cloned bool, err error) {
 		}()
 		if err == nil {
 			return true, nil
+		}
+		var left *TempFileLeftError
+		if errors.As(err, &left) {
+			return false, err
 		}
 		debug.Log("%v not cloned, to be removed: %v", path, err)
 	}
@@ -91,18 +97,38 @@ func openRegular(path string) (*os.File, os.FileInfo, error) {
 	return f, fi, nil
 }
 
+// TempFileLeftError is a clone's temporary file that couldn't be removed
+// after the clone failed: it is left in the target, under Path.
+type TempFileLeftError struct {
+	Path string
+	Err  error
+}
+
+func (e *TempFileLeftError) Error() string {
+	return fmt.Sprintf("temporary file %v left behind: %v", e.Path, e.Err)
+}
+
+func (e *TempFileLeftError) Unwrap() error { return e.Err }
+
+// removeTemp is os.Remove, for cloneOver's temporary file, replaced by tests.
+var removeTemp = os.Remove
+
 // cloneOver clones src into a new temporary file in dst's directory, made
 // with O_EXCL (os.CreateTemp, which tries other names while one is taken),
 // and renames it over dst.  Whatever fails, the temporary file, which
-// nothing else made, is removed, and dst is as it was.
+// nothing else made, is removed, and dst is as it was; one that can't be
+// removed is a TempFileLeftError among the errors, naming it.
 func cloneOver(src *os.File, dst string) (err error) {
 	tmp, err := os.CreateTemp(fixpath(filepath.Dir(dst)), cloneTempPattern)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if err != nil {
-			err = errors.Join(err, os.Remove(tmp.Name()))
+		if err == nil {
+			return
+		}
+		if rerr := removeTemp(tmp.Name()); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			err = errors.Join(err, &TempFileLeftError{Path: tmp.Name(), Err: rerr})
 		}
 	}()
 	err = cloneContents(tmp, src)

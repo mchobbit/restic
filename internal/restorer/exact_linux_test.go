@@ -60,3 +60,53 @@ func TestRestoreExactLabel(t *testing.T) {
 		rtest.Assert(t, exact == (err != nil), "exact %v: label removed: %v (%v)", exact, err != nil, err)
 	}
 }
+
+// fsImmutableFl is FS_IMMUTABLE_FL (chattr's i).
+const fsImmutableFl = 0x10
+
+// inodeFlags returns the inode flags of the file at path, and whether it
+// has any to read.
+func inodeFlags(path string) (uint32, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = f.Close() }()
+	flags, err := unix.IoctlGetUint32(int(f.Fd()), unix.FS_IOC_GETFLAGS)
+	return flags, err == nil
+}
+
+// setImmutable makes the file at path immutable (chattr +i), skipping the
+// test where that can't be done (not root, no inode flags).
+func setImmutable(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Open(path)
+	rtest.OK(t, err)
+	defer func() { _ = f.Close() }()
+	flags, err := unix.IoctlGetUint32(int(f.Fd()), unix.FS_IOC_GETFLAGS)
+	if err == nil {
+		err = unix.IoctlSetPointerInt(int(f.Fd()), unix.FS_IOC_SETFLAGS, int(flags|fsImmutableFl))
+	}
+	if err != nil {
+		t.Skipf("can't make %v immutable: %v", path, err)
+	}
+}
+
+// clearImmutable clears the immutable flag of the file at path, if any.
+func clearImmutable(path string) {
+	flags, ok := inodeFlags(path)
+	if !ok || flags&fsImmutableFl == 0 {
+		return
+	}
+	if f, err := os.Open(path); err == nil {
+		_ = unix.IoctlSetPointerInt(int(f.Fd()), unix.FS_IOC_SETFLAGS, int(flags&^fsImmutableFl))
+		_ = f.Close()
+	}
+}
+
+// isImmutable tells whether the file at path is immutable.
+func isImmutable(t *testing.T, path string) bool {
+	t.Helper()
+	flags, ok := inodeFlags(path)
+	return ok && flags&fsImmutableFl != 0
+}

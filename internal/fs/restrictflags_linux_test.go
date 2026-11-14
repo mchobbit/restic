@@ -45,6 +45,22 @@ func (f *fakeRestrictingFlags) ops() restrictingFlagOps {
 			}
 			return nil
 		},
+		addXflags: func(xflags uint32) error {
+			if f.noXattr {
+				return unix.ENOTTY
+			}
+			if f.zfs {
+				f.flags |= xflags
+				return nil
+			}
+			if xflags&fsXflagImmutable != 0 {
+				f.flags |= fsImmutableFl
+			}
+			if xflags&fsXflagAppend != 0 {
+				f.flags |= fsAppendFl
+			}
+			return nil
+		},
 	}
 }
 
@@ -65,15 +81,23 @@ func TestClearRestrictingWith(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := tc.file
-			rtest.OK(t, clearRestrictingWith("f", f.ops()))
+			cleared, err := clearRestrictingWith("f", f.ops())
+			rtest.OK(t, err)
 			rtest.Equals(t, uint32(0), f.flags&fsImmutableAppend)
 			rtest.Equals(t, tc.file.flags&^fsImmutableAppend, f.flags)
 			rtest.Equals(t, tc.wantSetflags, f.sets)
+			rtest.Equals(t, tc.file.flags&fsImmutableAppend, cleared)
+
+			// and back, exactly: OpenZFS 2.2's FS_IOC_FSSETXATTR would
+			// set other flags too (FS_SYNC_FL for FS_XFLAG_IMMUTABLE)
+			rtest.OK(t, putBackRestrictingWith("f", f.ops(), cleared))
+			rtest.Equals(t, tc.file.flags, f.flags)
 		})
 	}
 }
 
-// BackOtter: on a real file, i and a both go and the others stay, on the
+// BackOtter: on a real file, i and a both go and the others stay, and
+// putBack gives them back exactly, on the
 // test's file system (ZFS too: TMPDIR on a dataset).  Setting i or a takes
 // CAP_LINUX_IMMUTABLE (root); the test is skipped without it.
 func TestClearRestrictingFlagsFile(t *testing.T) {
@@ -91,11 +115,18 @@ func TestClearRestrictingFlagsFile(t *testing.T) {
 		if err := unix.IoctlSetPointerInt(fd, unix.FS_IOC_SETFLAGS, int(current|flags|nodump)); err != nil {
 			t.Skipf("can't set flags %#x: %v", flags, err)
 		}
-		rtest.OK(t, clearRestrictingFlags(path))
+		putBack := ClearRestrictingFlags(path)
 		after, err := unix.IoctlGetUint32(fd, unix.FS_IOC_GETFLAGS)
 		rtest.OK(t, err)
 		rtest.Equals(t, uint32(0), after&fsImmutableAppend)
 		rtest.Assert(t, after&nodump != 0, "nodump cleared: %#x", after)
+
+		// put back, exactly as they were, and cleared again
+		rtest.OK(t, putBack())
+		back, err := unix.IoctlGetUint32(fd, unix.FS_IOC_GETFLAGS)
+		rtest.OK(t, err)
+		rtest.Equals(t, current|flags|nodump, back)
+		ClearRestrictingFlags(path)
 		rtest.OK(t, os.WriteFile(path, []byte("rewritten"), 0o600))
 	}
 }

@@ -29,3 +29,29 @@ func birthTimeFirst(node *data.Node) (time.Time, bool, error) {
 	}
 	return birth, true, nil
 }
+
+// SameBirthTime tells whether now, what a backup would record for a file,
+// has the birth time a restore of node would leave it with: any, where
+// either has none (a system or file system that keeps none, a node from
+// one), since a restore then sets none.  On FreeBSD and NetBSD, which can
+// only lower a birth time, and lower it to node's mtime as well, a file
+// whose birth time is node's or earlier, and no later than node's mtime,
+// keeps it: a restore would leave it as it is.  Elsewhere (illumos) it is
+// node's.  A birth time that can't be decoded is none.
+func SameBirthTime(now, node *data.Node) bool {
+	have, ok, err := now.BirthTime()
+	if !ok || err != nil {
+		return true
+	}
+	want, ok, err := node.BirthTime()
+	if !ok || err != nil {
+		return true
+	}
+	if !birthTimeLowered {
+		return have.Equal(want)
+	}
+	if !node.ModTime.IsZero() && node.ModTime.Before(want) {
+		want = node.ModTime
+	}
+	return !have.After(want)
+}

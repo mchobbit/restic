@@ -21,7 +21,8 @@ const ufImmutable = 0x2
 // Under --exact a symbolic link that is kept (to the same target) loses
 // its restricting flags before its metadata is set, as any other entry,
 // and gets its node's back last: one with uchg whose times differ is
-// fixed in place, with no error.
+// fixed in place, with no error.  Where a symlink takes no flags (FreeBSD's
+// ZFS), the test is skipped.
 func TestRestoreExactKeptSymlinkFlags(t *testing.T) {
 	if _, err := exec.LookPath("chflags"); err != nil {
 		t.Skip("no chflags")
@@ -49,7 +50,10 @@ func TestRestoreExactKeptSymlinkFlags(t *testing.T) {
 	rtest.OK(t, os.Symlink("t", link))
 	old := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
 	lutimes(link, old)
-	chflags("uchg", link)
+	// FreeBSD's ZFS takes no flags on a symlink (EOPNOTSUPP)
+	if out, err := exec.Command("chflags", "-h", "uchg", link).CombinedOutput(); err != nil {
+		t.Skipf("no uchg on a symlink here: %v: %s", err, out)
+	}
 	repo := repository.TestRepository(t)
 	sn, node := exactBackup(t, repo, src)
 	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".8"
@@ -74,4 +78,31 @@ func TestRestoreExactKeptSymlinkFlags(t *testing.T) {
 	var st unix.Stat_t
 	rtest.OK(t, unix.Lstat(kept, &st))
 	rtest.Assert(t, uint32(st.Flags)&ufImmutable != 0, "uchg not set back: %#x", st.Flags)
+}
+
+// setImmutable makes the file at path immutable (uchg), skipping the test
+// where that can't be done.
+func setImmutable(t *testing.T, path string) {
+	t.Helper()
+	var st unix.Stat_t
+	rtest.OK(t, unix.Lstat(path, &st))
+	if err := unix.Chflags(path, int(uint32(st.Flags)|ufImmutable)); err != nil {
+		t.Skipf("can't make %v immutable: %v", path, err)
+	}
+}
+
+// clearImmutable clears uchg on the file at path, if it has it.
+func clearImmutable(path string) {
+	var st unix.Stat_t
+	if unix.Lstat(path, &st) == nil && uint32(st.Flags)&ufImmutable != 0 {
+		_ = unix.Chflags(path, int(uint32(st.Flags)&^ufImmutable))
+	}
+}
+
+// isImmutable tells whether the file at path has uchg.
+func isImmutable(t *testing.T, path string) bool {
+	t.Helper()
+	var st unix.Stat_t
+	rtest.OK(t, unix.Lstat(path, &st))
+	return uint32(st.Flags)&ufImmutable != 0
 }

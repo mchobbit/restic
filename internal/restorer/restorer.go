@@ -80,6 +80,9 @@ type Restorer struct {
 	// unbroken are the files, by location, whose hard link --exact
 	// couldn't break, left as they are (markUnbroken).
 	unbroken map[string]struct{}
+	// labelsKept are the SELinux labels --exact was refused to remove
+	// (removeLabel).
+	labelsKept labelsKept
 }
 
 var restorerAbortOnAllErrors = func(_ string, err error) error { return err }
@@ -368,17 +371,15 @@ func (res *Restorer) traverseTreeInner(ctx context.Context, target, location str
 }
 
 func (res *Restorer) restoreNodeTo(node *data.Node, target, location string) error {
-	// BackOtter: flags that refuse removal or new metadata come off
-	// first, where the node says what they are (clearRestrictingFlags),
-	// from a special file kept too (a symlink's uchg on the BSDs); the late
-	// flags pass sets the node's.  Under --exact, a special file that is
-	// already the same (a symbolic link to the same target) stays, and so
-	// stays shared.
-	if !res.opts.DryRun {
-		res.clearRestrictingFlags(node, target)
-	}
+	// BackOtter: under --exact, a special file that is already the same (a
+	// symbolic link to the same target) stays, and so stays shared; it loses
+	// its restricting flags only if its metadata differs
+	// (restoreNodeMetadataTo).  Anything else in the way loses those that
+	// refuse its removal first, where the node says what they are
+	// (clearRestrictingFlags); the late flags pass sets the node's.
 	if !res.opts.DryRun && !res.keptSpecial(node, target) {
 		debug.Log("restoreNode %v %v %v", node.Name, target, location)
+		res.clearRestrictingFlags(node, target)
 		if err := fs.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return errors.Wrap(err, "RemoveNode")
 		}
@@ -399,22 +400,25 @@ func (res *Restorer) restoreNodeMetadataTo(node *data.Node, target, location str
 		return nil
 	}
 	// BackOtter: under --exact, an entry whose metadata already matches is
-	// left untouched: setting it again would change its inode (the change
-	// time), which a btrfs snapshot then no longer shares.  A directory
-	// whose XFS options came off before its entries went in (and so
-	// doesn't match where its node has them) gets back those it had
-	// (putBackClearedXFS).
+	// left untouched, its restricting flags too: setting it again would
+	// change its inode (the change time), which a btrfs snapshot then no
+	// longer shares.  A directory whose XFS options came off before its
+	// entries went in (and so doesn't match where its node has them) gets
+	// back those it had (putBackClearedXFS).  Any other loses the flags
+	// that would refuse its metadata (clearRestrictingFlags), if they
+	// haven't come off already; the late flags pass sets the node's.
 	if res.opts.Exact && res.metadataMatches(node, target) {
 		debug.Log("metadata already matches: %v", target)
 		return nil
 	}
+	res.clearRestrictingFlags(node, target)
 	debug.Log("restoreNodeMetadata %v %v %v", node.Name, target, location)
 	err := fs.NodeRestoreMetadata(node, target, res.Warn, res.XattrSelectFilter, res.opts.OwnershipByName)
 	if err != nil {
 		debug.Log("node.RestoreMetadata(%s) error %v", target, err)
 		err = res.warnAboutAll(location, err)
 	}
-	err = errors.Join(err, res.removeLabel(node, target))
+	err = errors.Join(err, res.removeLabel(node, target, location))
 	// BackOtter: a node without a project ID in a snapshot from BackOtter
 	// had project ID 0; in another, the file keeps the one it has (one it
 	// inherited from its directory on bcachefs), as in stock restic.
@@ -464,12 +468,14 @@ func (res *Restorer) nodeFlagsKnown(node *data.Node) bool {
 // restore knows node's flags (nodeFlagsKnown), so that the late flags pass
 // gives the file those it should have.  Otherwise the file keeps its
 // flags, and what the restore does next fails as in stock restic, with
-// the error.  Never for what --delete removes.
-func (res *Restorer) clearRestrictingFlags(node *data.Node, target string) {
+// the error.  Never for what --delete removes.  It returns putBack, which
+// sets those it cleared again, for a file the restore leaves as it was
+// after all.
+func (res *Restorer) clearRestrictingFlags(node *data.Node, target string) (putBack func() error) {
 	if node == nil || !res.nodeFlagsKnown(node) {
-		return
+		return func() error { return nil }
 	}
-	fs.ClearRestrictingFlags(target)
+	return fs.ClearRestrictingFlags(target)
 }
 
 // metadataOnly is a regular file whose contents are right already: the
@@ -491,6 +497,10 @@ func (res *Restorer) metadataOnly(node *data.Node, target, location string, spar
 	if res.opts.DryRun {
 		filled = fs.HasHolesToFill(target, int64(node.Size))
 	} else {
+		// One to fill loses the flags that would refuse that first.
+		if fs.HasHolesToFill(target, int64(node.Size)) {
+			res.clearRestrictingFlags(node, target)
+		}
 		var err error
 		filled, err = fs.FillHoles(target, int64(node.Size))
 		if err != nil {
@@ -1147,6 +1157,11 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 			restoredFileCount++
 			return nil
 		}
+		// BackOtter: a file in the way loses the flags that would refuse
+		// its being rewritten, replaced or given its metadata (immutable,
+		// append-only, undeletable), where its node says what they are, as
+		// in rustic-bko; the late flags pass sets the node's.
+		res.clearRestrictingFlags(node, target)
 		// Whether the file goes into a new, empty file, which alone may
 		// be written sparse: a hole in an existing one would keep its old
 		// bytes.  The restorer replaces anything but a regular file.  A
@@ -1267,13 +1282,14 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 			sparse := res.nodeSparse(node, location)
 			buf, err = res.withOverwriteCheck(ctx, node, target, location, false, buf, func(updateMetadataOnly bool, matches *fileState) error {
 				// BackOtter: a file in the way loses the flags that
-				// would refuse its being rewritten, replaced or given
-				// its metadata (immutable, append-only, undeletable),
-				// where its node says what they are, as in rustic-bko;
-				// the late flags pass sets the node's.
-				if !res.opts.DryRun {
-					res.clearRestrictingFlags(node, target)
-				}
+				// would refuse its being changed (immutable,
+				// append-only, undeletable) only as the restore changes
+				// it, where its node says what they are: as it is
+				// written (writeFile), its link broken
+				// (breakLinkForExact), its holes filled (metadataOnly)
+				// or its metadata set (restoreNodeMetadataTo).  One
+				// whose contents and metadata are right keeps them, and
+				// its inode its change time.
 				unread := res.warnUnread(node, location)
 				if shared && updateMetadataOnly && node.Links > 1 {
 					// Its names may be the snapshot's already: that
@@ -1294,6 +1310,12 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 					}
 				}
 				if updateMetadataOnly {
+					// The snapshot's other names for it are linked to
+					// it in the second pass: a link to an immutable
+					// file is refused.
+					if node.Links > 1 && !res.opts.DryRun {
+						res.clearRestrictingFlags(node, target)
+					}
 					res.metadataOnly(node, target, location, sparse)
 					res.trackFile(location, true)
 					return nil
@@ -1407,6 +1429,7 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 	err = res.restoreFileFlags()
 	res.putBackClearedXFS()
 	res.warnTotals()
+	err = errors.Join(err, res.reportLabelsKept())
 	return restoredFileCount, err
 }
 

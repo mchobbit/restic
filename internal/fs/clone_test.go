@@ -184,3 +184,39 @@ func TestBreakHardLinkLongName(t *testing.T) {
 	rtest.Equals(t, reflinksWork(t, dir), cloned)
 	rtest.Equals(t, []string(nil), cloneTemps(t, dir))
 }
+
+// A clone that fails and can't remove its temporary file says so, naming
+// it (TempFileLeftError), and leaves the destination as it was; so does
+// BreakHardLink, which then doesn't remove the name either.
+func TestCloneTempFileLeft(t *testing.T) {
+	dir := rtest.TempDir(t)
+	reflinks := reflinksWork(t, dir)
+	defer func(orig func(string) error) { removeTemp = orig }(removeTemp)
+	removeTemp = func(string) error { return unix.EBUSY }
+	dst, other := filepath.Join(dir, "dst"), filepath.Join(dir, "other")
+	rtest.OK(t, os.WriteFile(dst, []byte("destination"), 0o644))
+	rtest.OK(t, os.Link(dst, other))
+	before, err := os.Lstat(dst)
+	rtest.OK(t, err)
+
+	src, err := os.Open(dst)
+	rtest.OK(t, err)
+	rtest.OK(t, src.Close()) // a clone from it fails
+	err = cloneOver(src, dst)
+	var left *TempFileLeftError
+	rtest.Assert(t, errors.As(err, &left), "no TempFileLeftError: %v", err)
+	rtest.Assert(t, errors.Is(err, unix.EBUSY), "not the removal's error: %v", err)
+	rtest.Equals(t, dir, filepath.Dir(left.Path))
+	rtest.Assert(t, strings.Contains(err.Error(), left.Path), "the error doesn't name %v: %v", left.Path, err)
+	rtest.Equals(t, []string{filepath.Base(left.Path)}, cloneTemps(t, dir))
+	assertFile(t, dst, "destination", before, "dst")
+	rtest.OK(t, os.Remove(left.Path))
+
+	if !cloneSupported || reflinks {
+		return
+	}
+	_, err = BreakHardLink(dst)
+	rtest.Assert(t, errors.As(err, &left), "BreakHardLink: no TempFileLeftError: %v", err)
+	assertFile(t, dst, "destination", before, "BreakHardLink's dst")
+	rtest.OK(t, os.Remove(left.Path))
+}

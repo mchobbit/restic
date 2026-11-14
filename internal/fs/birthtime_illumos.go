@@ -11,6 +11,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// birthTimeLowered is false: illumos sets any birth time (SameBirthTime).
+const birthTimeLowered = false
+
 // nodeRestoreBirthTime gives a regular file or directory its birth time,
 // ZFS's crtime, which can be set to any time: an nvlist with crtime alone,
 // written to its SUNWattr_rw view, sets it and leaves everything else.  It

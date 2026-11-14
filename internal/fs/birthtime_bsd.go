@@ -10,6 +10,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// birthTimeLowered tells SameBirthTime that a restore can only lower a
+// file's birth time here: FreeBSD and NetBSD set none, but lower it to any
+// mtime set before it.
+const birthTimeLowered = true
+
 // nodeRestoreBirthTime sets node's birth time, when it is earlier than its
 // mtime, as the file's mtime, through utimensat(2) with the atime omitted:
 // the kernel lowers the birth time with it, and the final times, set next,
