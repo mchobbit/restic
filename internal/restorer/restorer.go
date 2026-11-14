@@ -50,6 +50,12 @@ type Restorer struct {
 	// keep their restricting flags and XFS options until it does
 	// (changeDir).
 	untouchedDirs map[string]*data.Node
+	// replacedLinks are the files with other names, by device and inode,
+	// a name of which the restore removed or renamed another file over,
+	// clearing their restricting flags for that: they were the restore's
+	// to manage, and --delete clears them again for an unexpected name of
+	// such a file (removeUnexpected).
+	replacedLinks map[[2]uint64]struct{}
 	// warned are the warnings given once per restore, by key, with the
 	// number of times each came up; see warnAbout.
 	warnedMu sync.Mutex
@@ -385,7 +391,7 @@ func (res *Restorer) restoreNodeTo(node *data.Node, target, location string) err
 	// the node's.
 	if !res.opts.DryRun && !res.keptSpecial(node, target) {
 		debug.Log("restoreNode %v %v %v", node.Name, target, location)
-		if err := res.removeInTheWay(node, target, location); err != nil {
+		if _, err := res.removeInTheWay(node, target, location); err != nil {
 			return errors.Wrap(err, "RemoveNode")
 		}
 
@@ -473,8 +479,8 @@ func (res *Restorer) nodeFlagsKnown(node *data.Node) bool {
 // knows node's flags (nodeFlagsKnown), so that the late flags pass gives
 // the file those it should have.  Otherwise the file keeps its flags, and
 // what the restore does next fails as in stock restic, with the error.
-// Never for what --delete removes.  What the restore removes the name of
-// goes through clearRestrictingFlagsHeld.
+// Never for what --delete removes (but see removeUnexpected).  What the
+// restore removes the name of goes through clearRestrictingFlagsHeld.
 func (res *Restorer) clearRestrictingFlags(node *data.Node, target string) {
 	if node != nil && res.nodeFlagsKnown(node) {
 		fs.ClearRestrictingFlags(target)
@@ -487,37 +493,68 @@ func (res *Restorer) clearRestrictingFlags(node *data.Node, target string) {
 // failed, sets the flags it cleared again on the file it was, through a
 // descriptor held open since (fs.ClearRestrictingFlagsHeld), so that the
 // file's other names, outside the target too, keep them.  It must be
-// called.
-func (res *Restorer) clearRestrictingFlagsHeld(node *data.Node, target string) (putBack func() error) {
+// called, with whether the name is gone; a file with other names whose
+// name is gone is noted in replacedLinks, for --delete.
+func (res *Restorer) clearRestrictingFlagsHeld(node *data.Node, target string) (putBack func(gone bool) error) {
 	if node == nil || !res.nodeFlagsKnown(node) {
-		return func() error { return nil }
+		return func(bool) error { return nil }
 	}
-	return fs.ClearRestrictingFlagsHeld(target)
+	id, linked := linkedFileID(target)
+	held := clearFlagsHeld(target)
+	return func(gone bool) error {
+		if gone && linked {
+			if res.replacedLinks == nil {
+				res.replacedLinks = make(map[[2]uint64]struct{})
+			}
+			res.replacedLinks[id] = struct{}{}
+		}
+		return held()
+	}
+}
+
+// linkedFileID returns the device and inode of what is at path, and
+// whether it is a file (not a directory) with other names.
+func linkedFileID(path string) ([2]uint64, bool) {
+	fi, err := fs.Lstat(path)
+	if err != nil || fi.IsDir() {
+		return [2]uint64{}, false
+	}
+	return fileID(fi), fs.ExtendedStat(fi).Links > 1
+}
+
+// fileID returns the device and inode of the file fi describes.
+func fileID(fi os.FileInfo) [2]uint64 {
+	ext := fs.ExtendedStat(fi)
+	return [2]uint64{ext.DeviceID, ext.Inode}
 }
 
 // removeInTheWay removes what is at target, in the way of node, which the
 // restore replaces: it loses the restricting flags that would refuse that
 // first, where node says what they are, and a file with other names gets
-// them back once this name is gone (clearRestrictingFlagsHeld).  That they
-// can't be put back is an error for location, reported (sanitizeError);
-// the restore goes on.  Nothing there is nothing to do.
-func (res *Restorer) removeInTheWay(node *data.Node, target, location string) error {
+// them back once this name is gone (clearRestrictingFlagsHeld).  It tells
+// whether target is gone: removed, or nothing was there.  A removal that
+// fails is the error.  That the flags can't be put back is an error for
+// location, reported (sanitizeError), and the restore goes on, unless the
+// report stops it: then target is gone, and the error is the report's.
+func (res *Restorer) removeInTheWay(node *data.Node, target, location string) (gone bool, err error) {
 	res.changeDir(filepath.Dir(target))
 	putBack := res.clearRestrictingFlagsHeld(node, target)
-	err := fs.Remove(target)
-	if perr := putBack(); perr != nil {
+	err = fs.Remove(target)
+	gone = err == nil || errors.Is(err, os.ErrNotExist)
+	perr := putBack(gone)
+	if perr != nil {
 		perr = fmt.Errorf("restricting flags not put back on its other names: %w", perr)
-		if err != nil {
-			return errors.Join(err, perr)
-		}
-		if err := res.sanitizeError(location, perr); err != nil {
-			return err
-		}
 	}
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	if !gone {
+		if perr != nil {
+			err = errors.Join(err, perr)
+		}
+		return false, err
 	}
-	return err
+	if perr != nil {
+		return true, res.sanitizeError(location, perr)
+	}
+	return true, nil
 }
 
 // noteUntouchedDir notes that the directory at target, with node node (nil
@@ -854,7 +891,7 @@ func (res *Restorer) restoreFileFlags() error {
 
 func (res *Restorer) restoreHardlinkAt(node *data.Node, target, path, location string) error {
 	if !res.opts.DryRun {
-		if err := res.removeInTheWay(node, path, location); err != nil {
+		if _, err := res.removeInTheWay(node, path, location); err != nil {
 			return errors.Wrap(err, "RemoveCreateHardlink")
 		}
 		err := fs.Link(target, path)
@@ -922,7 +959,7 @@ func (res *Restorer) ensureDirWithFlags(target, location string, node *data.Node
 	fi, err := fs.Lstat(target)
 	created := errors.Is(err, os.ErrNotExist) || err == nil && !fi.IsDir()
 	if err == nil && !fi.IsDir() {
-		if err := res.removeInTheWay(node, target, location); err != nil {
+		if _, err := res.removeInTheWay(node, target, location); err != nil {
 			return fmt.Errorf("failed to remove stale item: %w", err)
 		}
 	}
@@ -1266,17 +1303,20 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 		linked := err == nil && fi.Mode().IsRegular() && fs.ExtendedStat(fi).Links > 1
 		switch {
 		case linked:
-			if err := res.removeInTheWay(node, target, location); err != nil {
+			if _, err := res.removeInTheWay(node, target, location); err != nil {
 				return err
 			}
 			fresh, matches = true, nil
 		case unread:
-			err := res.removeInTheWay(node, target, location)
-			fresh = err == nil
-			if !fresh {
-				if err := res.sanitizeError(location, err); err != nil {
-					return err
-				}
+			// One that can't be removed is written over, with the
+			// error.
+			gone, err := res.removeInTheWay(node, target, location)
+			fresh = gone
+			if !gone {
+				err = res.sanitizeError(location, err)
+			}
+			if err != nil {
+				return err
 			}
 		default:
 			fresh = errors.Is(err, os.ErrNotExist) || err == nil && !fi.Mode().IsRegular()
@@ -1505,11 +1545,15 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 		},
 		leaveDir: func(node *data.Node, target, location string, expectedFilenames []string) error {
 			// BackOtter: the restore is done with the directory's
-			// entries.
+			// entries.  One that --delete can't empty still gets its
+			// metadata, and its restricting flags (which came off for
+			// the removals: changeDir) in the late pass.
 			defer delete(res.untouchedDirs, target)
+			var delErr error
 			if res.opts.Delete {
-				if err := res.removeUnexpectedFiles(ctx, target, location, expectedFilenames); err != nil {
-					return err
+				delErr = res.removeUnexpectedFiles(ctx, target, location, expectedFilenames)
+				if ctx.Err() != nil {
+					return delErr
 				}
 			}
 
@@ -1519,16 +1563,16 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 				// is left as it is otherwise, as for a whole snapshot,
 				// which has no node of its own.
 				if targetNode == nil {
-					return nil
+					return delErr
 				}
-				return res.restoreNodeMetadataTo(targetNode, target, location)
+				return errors.Join(delErr, res.restoreNodeMetadataTo(targetNode, target, location))
 			}
 
 			err := res.restoreNodeMetadataTo(node, target, location)
 			if err == nil {
 				res.opts.Progress.AddProgress(location, ActionDirRestored, 0, 0)
 			}
-			return err
+			return errors.Join(delErr, err)
 		},
 	})
 	if err != nil {
@@ -1578,27 +1622,42 @@ func (res *Restorer) removeUnexpectedFiles(ctx context.Context, target, location
 		selectedForRestore, _ := res.SelectFilter(nodeLocation, false)
 		// only delete files that were selected for restore
 		if selectedForRestore {
-			// First collect all files that will be deleted
-			var filesToDelete []string
-			err := filepath.Walk(nodeTarget, func(path string, _ os.FileInfo, err error) error {
+			// First collect all files that will be deleted.  BackOtter:
+			// and the names of files the restore replaced another name
+			// of (removeUnexpected).  An entry that can't be removed is
+			// an error of its own, and the others are still removed.
+			var filesToDelete, replaced []string
+			err := filepath.Walk(nodeTarget, func(path string, fi os.FileInfo, err error) error {
 				if err != nil {
 					return err
 				}
 				filesToDelete = append(filesToDelete, path)
+				if res.replacedLink(fi) {
+					replaced = append(replaced, path)
+				}
 				return nil
 			})
 			if err != nil {
-				return err
+				if err := res.sanitizeError(nodeLocation, err); err != nil {
+					return err
+				}
+				continue
 			}
 
 			if !res.opts.DryRun {
 				// Perform the deletion.  BackOtter: the directory loses
 				// the restricting flags that would refuse that, where
-				// its node says what they are (changeDir); what is
-				// removed keeps its own, and stays if they refuse it.
+				// its node says what they are (changeDir).
 				res.changeDir(target)
-				if err := fs.RemoveAll(nodeTarget); err != nil {
+				gone, err := res.removeUnexpected(nodeTarget, nodeLocation, replaced)
+				if !gone {
+					err = res.sanitizeError(nodeLocation, err)
+				}
+				if err != nil {
 					return err
+				}
+				if !gone {
+					continue
 				}
 			}
 
@@ -1610,6 +1669,50 @@ func (res *Restorer) removeUnexpectedFiles(ctx context.Context, target, location
 	}
 
 	return nil
+}
+
+// replacedLink tells whether fi is a name of a file the restore replaced
+// another name of (replacedLinks).
+func (res *Restorer) replacedLink(fi os.FileInfo) bool {
+	if len(res.replacedLinks) == 0 || fi.IsDir() {
+		return false
+	}
+	_, ok := res.replacedLinks[fileID(fi)]
+	return ok
+}
+
+// removeUnexpected removes path, which --delete removes, and everything
+// below it (fs.RemoveAll), as in stock restic: what keeps restricting
+// flags of its own stays, and that is the error.  But replaced, the names
+// there of files the restore replaced another name of (replacedLink),
+// lose those flags first, which were the restore's to manage
+// (clearRestrictingFlagsHeld), and the files' other names, outside the
+// target too, get them back once these are gone.  It tells whether path is
+// gone, as removeInTheWay does, and reports for location the flags that
+// can't be put back.
+func (res *Restorer) removeUnexpected(path, location string, replaced []string) (gone bool, err error) {
+	putBacks := make([]func() error, 0, len(replaced))
+	for _, name := range replaced {
+		putBacks = append(putBacks, clearFlagsHeld(name))
+	}
+	err = fs.RemoveAll(path)
+	var perr error
+	for _, putBack := range putBacks {
+		perr = errors.Join(perr, putBack())
+	}
+	if perr != nil {
+		perr = fmt.Errorf("restricting flags not put back on its other names: %w", perr)
+	}
+	if err != nil {
+		if perr != nil {
+			err = errors.Join(err, perr)
+		}
+		return false, err
+	}
+	if perr != nil {
+		return true, res.sanitizeError(location, perr)
+	}
+	return true, nil
 }
 
 func (res *Restorer) trackFile(location string, metadataOnly bool) {

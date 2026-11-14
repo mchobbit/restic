@@ -65,7 +65,7 @@ func setFlagsOf(path string, symlink bool, flags uint32) error {
 // or directory at path is opened, and its flags cleared and set again with
 // fchflags(2) through the descriptor.  A symbolic link, which can't be
 // opened, or a file that can't be (not root, mode 0), is cleared by path
-// (ClearRestrictingFlags).
+// (clearRestrictingFlagsByPath).
 func clearRestrictingFlagsHeld(path string) (putBack func() error) {
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {
@@ -75,12 +75,12 @@ func clearRestrictingFlagsHeld(path string) (putBack func() error) {
 		return noPutBack
 	}
 	if typ := st.Mode & unix.S_IFMT; typ != unix.S_IFREG && typ != unix.S_IFDIR {
-		return ClearRestrictingFlags(path)
+		return clearRestrictingFlagsByPath(path)
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		debug.Log("%v not held for its restricting flags: %v", path, err)
-		return ClearRestrictingFlags(path)
+		return clearRestrictingFlagsByPath(path)
 	}
 	held := false
 	defer func() {
@@ -90,10 +90,10 @@ func clearRestrictingFlagsHeld(path string) (putBack func() error) {
 	}()
 	if err := unix.Fstat(fd, &st); err != nil {
 		debug.Log("%v not held for its restricting flags: %v", path, err)
-		return ClearRestrictingFlags(path)
+		return clearRestrictingFlagsByPath(path)
 	}
 	if typ := st.Mode & unix.S_IFMT; typ != unix.S_IFREG && typ != unix.S_IFDIR {
-		return ClearRestrictingFlags(path) // replaced since
+		return clearRestrictingFlagsByPath(path) // replaced since
 	}
 	flags := uint32(st.Flags)
 	cleared := flags & restrictingFlags
@@ -116,6 +116,20 @@ func clearRestrictingFlagsHeld(path string) (putBack func() error) {
 		}
 		if err := unix.Fchflags(fd, int(uint32(st.Flags)|cleared)); err != nil {
 			return &os.PathError{Op: "fchflags", Path: path, Err: err}
+		}
+		return nil
+	}
+}
+
+// clearRestrictingFlagsByPath is ClearRestrictingFlags for what
+// clearRestrictingFlagsHeld can't hold.  Its putBack goes by path, which
+// the restore has removed by then unless the removal failed: nothing there
+// is nothing to do (the file's other names, if any, can't be reached).
+func clearRestrictingFlagsByPath(path string) (putBack func() error) {
+	byPath := ClearRestrictingFlags(path)
+	return func() error {
+		if err := byPath(); err != nil && !errors.Is(err, unix.ENOENT) {
+			return err
 		}
 		return nil
 	}

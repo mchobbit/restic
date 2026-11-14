@@ -167,11 +167,13 @@ func relBelow(dir, path string) (string, bool) {
 	return rel, true
 }
 
-// breakHardLink and removeSELinuxLabel are fs.BreakHardLink and
-// fs.RemoveSELinuxLabel, replaced by tests.
+// breakHardLink, removeSELinuxLabel and clearFlagsHeld are
+// fs.BreakHardLink, fs.RemoveSELinuxLabel and fs.ClearRestrictingFlagsHeld,
+// replaced by tests.
 var (
 	breakHardLink      = fs.BreakHardLink
 	removeSELinuxLabel = fs.RemoveSELinuxLabel
+	clearFlagsHeld     = fs.ClearRestrictingFlagsHeld
 )
 
 // sharedFile tells whether target is a regular file with other names, which
@@ -199,7 +201,7 @@ func (res *Restorer) breakLinkForExact(node *data.Node, target, location string)
 	res.changeDir(filepath.Dir(target))
 	putBack := res.clearRestrictingFlagsHeld(node, target)
 	cloned, err := breakHardLink(target)
-	perr := putBack()
+	perr := putBack(err == nil)
 	if err != nil {
 		if perr != nil {
 			err = errors.Join(err, fmt.Errorf("its restricting flags not set back: %w", perr))

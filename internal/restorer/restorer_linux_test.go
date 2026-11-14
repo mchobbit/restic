@@ -853,7 +853,8 @@ func TestRestorerXFSOptionsInterrupted(t *testing.T) {
 
 // With root, on a loop XFS: with --delete, a directory whose extra entry
 // can't be removed (immutable) fails, and the restore goes on (Error
-// returns nil): the directory still gets back its XFS options.
+// returns nil): the directory still gets its metadata, and its XFS options
+// in the late pass.
 func TestRestorerXFSOptionsDeleteFails(t *testing.T) {
 	mnt := mountLoopFS(t, 320<<20, "mkfs.xfs", "-q", "-f")
 	repo, sn := xfsOptionsSnapshot(t)

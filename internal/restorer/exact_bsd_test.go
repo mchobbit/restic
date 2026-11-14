@@ -3,6 +3,7 @@
 package restorer
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +16,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// ufImmutable is uchg (UF_IMMUTABLE), the same bit on every BSD.
-const ufImmutable = 0x2
+// ufImmutable is uchg (UF_IMMUTABLE), sfImmutable schg (SF_IMMUTABLE): the
+// same bits on every BSD.
+const (
+	ufImmutable = 0x2
+	sfImmutable = 0x20000
+)
 
 // Under --exact a symbolic link that is kept (to the same target) loses
 // its restricting flags before its metadata is set, as any other entry,
@@ -80,29 +85,87 @@ func TestRestoreExactKeptSymlinkFlags(t *testing.T) {
 	rtest.Assert(t, uint32(st.Flags)&ufImmutable != 0, "uchg not set back: %#x", st.Flags)
 }
 
-// setImmutable makes the file at path immutable (uchg), skipping the test
-// where that can't be done.
+// A symbolic link with uchg whose target differs from its node's is
+// replaced, with --exact and without: its flags come off by path (it can't
+// be held open), and putting them back finds nothing there, which is
+// nothing to do, not an error.  The new link gets its node's (uchg).
+// Where a symlink takes no flags (FreeBSD's ZFS), the test is skipped.
+func TestRestoreExactReplacedSymlinkFlags(t *testing.T) {
+	if _, err := exec.LookPath("chflags"); err != nil {
+		t.Skip("no chflags")
+	}
+	tmp := rtest.TempDir(t)
+	src := filepath.Join(tmp, "src")
+	var links []string
+	t.Cleanup(func() {
+		for _, path := range links {
+			_ = exec.Command("chflags", "-h", "nouchg", path).Run()
+		}
+	})
+	uchg := func(path string) {
+		t.Helper()
+		links = append(links, path)
+		if out, err := exec.Command("chflags", "-h", "uchg", path).CombinedOutput(); err != nil {
+			// FreeBSD's ZFS takes no flags on a symlink (EOPNOTSUPP)
+			t.Skipf("no uchg on a symlink here: %v: %s", err, out)
+		}
+	}
+	rtest.OK(t, os.Mkdir(src, 0o755))
+	rtest.OK(t, os.Symlink("t", filepath.Join(src, "l")))
+	uchg(filepath.Join(src, "l"))
+	repo := repository.TestRepository(t)
+	sn, node := exactBackup(t, repo, src)
+	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".10"
+
+	for _, exact := range []bool{true, false} {
+		t.Run(map[bool]string{true: "exact", false: "plain"}[exact], func(t *testing.T) {
+			dst := filepath.Join(tmp, map[bool]string{true: "exact", false: "plain"}[exact])
+			l := filepath.Join(dst, "l")
+			rtest.OK(t, os.Mkdir(dst, 0o755))
+			rtest.OK(t, os.Symlink("other", l))
+			uchg(l)
+
+			res := NewRestorer(repo, sn, Options{Exact: exact})
+			res.TargetNode = node
+			exactRestoreWith(t, res, dst)
+			got, err := os.Readlink(l)
+			rtest.OK(t, err)
+			rtest.Equals(t, "t", got)
+			var st unix.Stat_t
+			rtest.OK(t, unix.Lstat(l, &st))
+			rtest.Assert(t, uint32(st.Flags)&ufImmutable != 0, "uchg not set: %#x", st.Flags)
+		})
+	}
+}
+
+// setImmutable makes the file at path immutable: uchg, or schg where the
+// file system takes no uchg (FreeBSD's ZFS, which takes only the system
+// flags), skipping the test where neither can be set.
 func setImmutable(t *testing.T, path string) {
 	t.Helper()
 	var st unix.Stat_t
 	rtest.OK(t, unix.Lstat(path, &st))
-	if err := unix.Chflags(path, int(uint32(st.Flags)|ufImmutable)); err != nil {
+	err := unix.Chflags(path, int(uint32(st.Flags)|ufImmutable))
+	if errors.Is(err, unix.EOPNOTSUPP) {
+		err = unix.Chflags(path, int(uint32(st.Flags)|sfImmutable))
+	}
+	if err != nil {
 		t.Skipf("can't make %v immutable: %v", path, err)
 	}
 }
 
-// clearImmutable clears uchg on the file at path, if it has it.
+// clearImmutable clears uchg and schg on the file at path, if it has them.
 func clearImmutable(path string) {
 	var st unix.Stat_t
-	if unix.Lstat(path, &st) == nil && uint32(st.Flags)&ufImmutable != 0 {
-		_ = unix.Chflags(path, int(uint32(st.Flags)&^ufImmutable))
+	if unix.Lstat(path, &st) == nil && uint32(st.Flags)&(ufImmutable|sfImmutable) != 0 {
+		_ = unix.Chflags(path, int(uint32(st.Flags)&^(ufImmutable|sfImmutable)))
 	}
 }
 
-// isImmutable tells whether the file at path has uchg.
+// isImmutable tells whether the file at path has uchg or schg.
 func isImmutable(t *testing.T, path string) bool {
 	t.Helper()
 	var st unix.Stat_t
 	rtest.OK(t, unix.Lstat(path, &st))
-	return uint32(st.Flags)&ufImmutable != 0
+	return uint32(st.Flags)&(ufImmutable|sfImmutable) != 0
 }

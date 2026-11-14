@@ -37,7 +37,8 @@ func TestRestoreExactBtrfs(t *testing.T) {
 	t.Run("CloneFailsSparse", TestRestoreExactCloneFailsSparse)
 	t.Run("Label", TestRestoreExactLabel)
 	t.Run("OutsideNameKeepsFlags", TestRestoreExactOutsideNameKeepsFlags)
-	t.Run("DeleteKeepsFlagged", TestRestoreExactDeleteKeepsFlagged)
+	t.Run("DeleteReplacedLink", TestRestoreExactDeleteReplacedLink)
+	t.Run("DeleteReplacedSiblings", TestRestoreExactDeleteReplacedSiblings)
 	t.Run("KeptImmutable", TestRestoreExactKeptImmutable)
 }
 

@@ -3,6 +3,7 @@ package restorer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -403,4 +404,39 @@ func TestRestoreExactLabelNotRemoved(t *testing.T) {
 		rtest.OK(t, err)
 		rtest.Equals(t, test.errors, errs, test.name)
 	}
+}
+
+// A file whose contents weren't backed up goes into a new file.  That the
+// restricting flags of the one it replaces can't be put back on its other
+// names is reported once, where it fails, and the restore stops; the error
+// then goes up as any visitor's (traverseTree), not reported again as a
+// failed removal.
+func TestRestoreExactUnreadPutBackReportedOnce(t *testing.T) {
+	defer func(orig func(string) func() error) { clearFlagsHeld = orig }(clearFlagsHeld)
+	failed := errors.New("put back failed")
+	clearFlagsHeld = func(string) func() error { return func() error { return failed } }
+	markUnread := func(_ *FileAttributes, isDir bool) map[data.GenericAttributeType]json.RawMessage {
+		if isDir {
+			return nil
+		}
+		return map[data.GenericAttributeType]json.RawMessage{data.TypeIllumosUnreadSize: json.RawMessage(`4`)}
+	}
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{"f": File{Data: ""}}}, markUnread)
+	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".10"
+	dst := rtest.TempDir(t)
+	rtest.OK(t, os.WriteFile(filepath.Join(dst, "f"), []byte("stale"), 0o644))
+
+	res := NewRestorer(repo, sn, Options{})
+	res.Warn = func(string) {}
+	var reports []string
+	res.Error = func(location string, err error) error {
+		reports = append(reports, location+": "+err.Error())
+		return err
+	}
+	_, err := res.RestoreTo(context.Background(), dst)
+	rtest.Assert(t, errors.Is(err, failed), "restore error %v", err)
+	f := string(filepath.Separator) + "f: restricting flags not put back on its other names: put back failed"
+	// once where it fails, and once as the error that stops the restore
+	rtest.Equals(t, []string{f, f}, reports)
 }

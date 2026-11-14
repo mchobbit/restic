@@ -4,6 +4,7 @@ package restorer
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/repository"
 	rtest "github.com/restic/restic/internal/test"
+	"golang.org/x/sys/unix"
 )
 
 // Under --exact a file whose contents and metadata match keeps its
@@ -139,18 +141,18 @@ func TestRestoreExactOutsideNameKeepsFlags(t *testing.T) {
 	}
 }
 
-// --delete never clears flags, under --exact too: a name the snapshot
-// hasn't got of an immutable file stays, with an error, though the restore
-// broke the hard link of another of its names, which lost them only for
-// that.
-func TestRestoreExactDeleteKeepsFlagged(t *testing.T) {
+// Under --exact, --delete removes a name the snapshot hasn't got of an
+// immutable file whose hard link the restore broke: the flags were the
+// restore's to manage, and go back on the name outside the target, which
+// keeps the file.
+func TestRestoreExactDeleteReplacedLink(t *testing.T) {
 	repo := repository.TestRepository(t)
 	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{"f": File{Data: "snapshot"}}}, noopGetGenericAttributes)
 	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".10"
 	tmp := rtest.TempDir(t)
 	dst, outside := filepath.Join(tmp, "dst"), filepath.Join(tmp, "outside")
 	f, x := filepath.Join(dst, "f"), filepath.Join(dst, "x")
-	t.Cleanup(func() { clearImmutable(outside); clearImmutable(f) })
+	t.Cleanup(func() { clearImmutableTree(tmp) })
 	rtest.OK(t, os.Mkdir(dst, 0o755))
 	rtest.OK(t, os.WriteFile(outside, []byte("outside"), 0o644))
 	rtest.OK(t, os.Link(outside, f))
@@ -158,19 +160,245 @@ func TestRestoreExactDeleteKeepsFlagged(t *testing.T) {
 	setImmutable(t, outside)
 
 	res := NewRestorer(repo, sn, Options{Exact: true})
-	var errs []string
-	res.Error = func(location string, err error) error {
-		errs = append(errs, location)
-		return nil
-	}
+	errs := collectErrors(res)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	_, err := res.RestoreTo(ctx, dst)
 	rtest.OK(t, err)
-	rtest.Equals(t, []string{string(filepath.Separator)}, errs)
-	rtest.Assert(t, sameFile(outside, x), "x removed or replaced")
-	rtest.Assert(t, isImmutable(t, x), "x lost its flags")
-	got, err := os.ReadFile(f)
+	rtest.Equals(t, []string(nil), *errs)
+	_, err = os.Lstat(x)
+	rtest.Assert(t, errors.Is(err, os.ErrNotExist), "x not removed: %v", err)
+	rtest.Assert(t, isImmutable(t, outside), "the outside name lost its flags")
+	got, err := os.ReadFile(outside)
+	rtest.OK(t, err)
+	rtest.Equals(t, "outside", string(got))
+	got, err = os.ReadFile(f)
 	rtest.OK(t, err)
 	rtest.Equals(t, "snapshot", string(got))
+}
+
+// restoreModes are a restore without --delete, with it, and with --exact.
+var restoreModes = []struct {
+	name string
+	opts Options
+}{
+	{"plain", Options{}},
+	{"delete", Options{Delete: true}},
+	{"exact", Options{Exact: true}},
+}
+
+// --delete (plain or with --exact) removes the names the snapshot hasn't
+// got of a file a name of which the restore replaced, though the file is
+// immutable, and its name outside the target keeps the file and its flags.
+// The directories they were in (rescue/ and d/, immutable) get their mode
+// and flags.  rescue/ has a, b, c and d, all one file; the snapshot has
+// only a and b, a new file.  d/ has f and x, one file; the snapshot has
+// only f.
+func TestRestoreExactDeleteReplacedSiblings(t *testing.T) {
+	tmp := rtest.TempDir(t)
+	t.Cleanup(func() { clearImmutableTree(tmp) })
+	src := filepath.Join(tmp, "src")
+	mkdirMode(t, filepath.Join(src, "rescue"), 0o750)
+	mkdirMode(t, filepath.Join(src, "d"), 0o750)
+	rtest.OK(t, os.WriteFile(filepath.Join(src, "rescue", "a"), []byte("new"), 0o644))
+	rtest.OK(t, os.Link(filepath.Join(src, "rescue", "a"), filepath.Join(src, "rescue", "b")))
+	rtest.OK(t, os.WriteFile(filepath.Join(src, "d", "f"), []byte("f new"), 0o644))
+	for _, name := range []string{"rescue/a", "rescue", "d"} {
+		setImmutable(t, filepath.Join(src, name))
+	}
+	repo := repository.TestRepository(t)
+	sn, node := exactBackup(t, repo, src)
+	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".10"
+
+	for _, mode := range restoreModes[1:] {
+		t.Run(mode.name, func(t *testing.T) {
+			dst, outside := filepath.Join(tmp, mode.name), filepath.Join(tmp, mode.name+"-outside")
+			rescue, d := filepath.Join(dst, "rescue"), filepath.Join(dst, "d")
+			mkdirMode(t, rescue, 0o755)
+			mkdirMode(t, d, 0o755)
+			rtest.OK(t, os.WriteFile(outside, []byte("old"), 0o644))
+			for _, name := range []string{"a", "b", "c", "d"} {
+				rtest.OK(t, os.Link(outside, filepath.Join(rescue, name)))
+			}
+			rtest.OK(t, os.WriteFile(filepath.Join(d, "f"), []byte("f old"), 0o644))
+			rtest.OK(t, os.Link(filepath.Join(d, "f"), filepath.Join(d, "x")))
+			for _, path := range []string{outside, filepath.Join(d, "f"), rescue, d} {
+				setImmutable(t, path)
+			}
+
+			res := NewRestorer(repo, sn, mode.opts)
+			res.TargetNode = node
+			errs := collectErrors(res)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			_, err := res.RestoreTo(ctx, dst)
+			rtest.OK(t, err)
+			rtest.Equals(t, []string(nil), *errs)
+
+			for _, name := range []string{"rescue/c", "rescue/d", "d/x"} {
+				_, err := os.Lstat(filepath.Join(dst, name))
+				rtest.Assert(t, errors.Is(err, os.ErrNotExist), "%v not removed: %v", name, err)
+			}
+			a, b := filepath.Join(rescue, "a"), filepath.Join(rescue, "b")
+			rtest.Assert(t, sameFile(a, b), "a and b not one file")
+			rtest.Assert(t, !sameFile(a, outside), "a still the outside file")
+			rtest.Assert(t, isImmutable(t, a), "a not immutable")
+			got, err := os.ReadFile(a)
+			rtest.OK(t, err)
+			rtest.Equals(t, "new", string(got))
+			got, err = os.ReadFile(filepath.Join(d, "f"))
+			rtest.OK(t, err)
+			rtest.Equals(t, "f new", string(got))
+			rtest.Assert(t, isImmutable(t, outside), "the outside name lost its flags")
+			got, err = os.ReadFile(outside)
+			rtest.OK(t, err)
+			rtest.Equals(t, "old", string(got))
+			for _, dir := range []string{rescue, d} {
+				checkDir(t, dir, 0o750)
+			}
+		})
+	}
+}
+
+// --delete (plain or with --exact) leaves an entry the snapshot hasn't got
+// that is immutable on its own, the restore having touched no other name
+// of it, with an error, but removes the directory's other such entries, and
+// the directory (immutable) still gets its mode and flags.
+func TestRestoreExactDeleteImmutableDir(t *testing.T) {
+	tmp := rtest.TempDir(t)
+	t.Cleanup(func() { clearImmutableTree(tmp) })
+	src := filepath.Join(tmp, "src")
+	mkdirMode(t, filepath.Join(src, "d"), 0o750)
+	rtest.OK(t, os.WriteFile(filepath.Join(src, "d", "k"), []byte("kept"), 0o644))
+	setImmutable(t, filepath.Join(src, "d"))
+	repo := repository.TestRepository(t)
+	sn, node := exactBackup(t, repo, src)
+	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".10"
+
+	for _, mode := range restoreModes[1:] {
+		t.Run(mode.name, func(t *testing.T) {
+			dst := filepath.Join(tmp, mode.name)
+			d := filepath.Join(dst, "d")
+			mkdirMode(t, d, 0o755)
+			for _, name := range []string{"k", "own", "stale1", "stale2"} {
+				rtest.OK(t, os.WriteFile(filepath.Join(d, name), []byte(name), 0o644))
+			}
+			setImmutable(t, filepath.Join(d, "own"))
+			setImmutable(t, d)
+
+			res := NewRestorer(repo, sn, mode.opts)
+			res.TargetNode = node
+			errs := collectErrors(res)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			_, err := res.RestoreTo(ctx, dst)
+			rtest.OK(t, err)
+			sep := string(filepath.Separator)
+			rtest.Assert(t, len(*errs) == 1 && strings.HasPrefix((*errs)[0], sep+"d"+sep+"own: "), "errors %v", *errs)
+
+			rtest.Assert(t, isImmutable(t, filepath.Join(d, "own")), "own lost its flags")
+			for _, name := range []string{"stale1", "stale2"} {
+				_, err := os.Lstat(filepath.Join(d, name))
+				rtest.Assert(t, errors.Is(err, os.ErrNotExist), "%v not removed: %v", name, err)
+			}
+			got, err := os.ReadFile(filepath.Join(d, "k"))
+			rtest.OK(t, err)
+			rtest.Equals(t, "kept", string(got))
+			checkDir(t, d, 0o750)
+		})
+	}
+}
+
+// A restore makes entries in an existing immutable directory (a new file,
+// a hard link of it, a symbolic link, a FIFO and a subdirectory), without
+// --delete, with it and with --exact, and the directory gets its mode and
+// its flags back.
+func TestRestoreExactEntriesInImmutableDir(t *testing.T) {
+	tmp := rtest.TempDir(t)
+	t.Cleanup(func() { clearImmutableTree(tmp) })
+	src := filepath.Join(tmp, "src")
+	sd := filepath.Join(src, "d")
+	mkdirMode(t, filepath.Join(sd, "sub"), 0o755)
+	rtest.OK(t, os.Chmod(sd, 0o750))
+	rtest.OK(t, os.WriteFile(filepath.Join(sd, "kept"), []byte("kept"), 0o644))
+	rtest.OK(t, os.WriteFile(filepath.Join(sd, "new"), []byte("new"), 0o644))
+	rtest.OK(t, os.Link(filepath.Join(sd, "new"), filepath.Join(sd, "h")))
+	rtest.OK(t, os.Symlink("new", filepath.Join(sd, "l")))
+	rtest.OK(t, unix.Mkfifo(filepath.Join(sd, "p"), 0o600))
+	rtest.OK(t, os.WriteFile(filepath.Join(sd, "sub", "f"), []byte("in sub"), 0o644))
+	setImmutable(t, sd)
+	repo := repository.TestRepository(t)
+	sn, node := exactBackup(t, repo, src)
+	sn.ProgramVersion = "restic 0.19.1" + data.BackOtterBuild + ".10"
+
+	for _, mode := range restoreModes {
+		t.Run(mode.name, func(t *testing.T) {
+			dst := filepath.Join(tmp, mode.name)
+			d := filepath.Join(dst, "d")
+			mkdirMode(t, d, 0o755)
+			rtest.OK(t, os.WriteFile(filepath.Join(d, "kept"), []byte("kept"), 0o644))
+			rtest.OK(t, os.WriteFile(filepath.Join(d, "stale"), []byte("stale"), 0o644))
+			setImmutable(t, d)
+
+			res := NewRestorer(repo, sn, mode.opts)
+			res.TargetNode = node
+			exactRestoreWith(t, res, dst)
+
+			rtest.Assert(t, sameFile(filepath.Join(d, "new"), filepath.Join(d, "h")), "h not a link of new")
+			got, err := os.ReadFile(filepath.Join(d, "h"))
+			rtest.OK(t, err)
+			rtest.Equals(t, "new", string(got))
+			got, err = os.ReadFile(filepath.Join(d, "sub", "f"))
+			rtest.OK(t, err)
+			rtest.Equals(t, "in sub", string(got))
+			link, err := os.Readlink(filepath.Join(d, "l"))
+			rtest.OK(t, err)
+			rtest.Equals(t, "new", link)
+			fi, err := os.Lstat(filepath.Join(d, "p"))
+			rtest.OK(t, err)
+			rtest.Assert(t, fi.Mode()&os.ModeNamedPipe != 0, "p is %v, not a FIFO", fi.Mode())
+			_, err = os.Lstat(filepath.Join(d, "stale"))
+			removed := errors.Is(err, os.ErrNotExist)
+			rtest.Assert(t, removed == (mode.opts.Delete || mode.opts.Exact), "stale removed %v: %v", removed, err)
+			checkDir(t, d, 0o750)
+		})
+	}
+}
+
+// collectErrors makes res's errors a list, of their locations and
+// messages, which the restore goes on past.
+func collectErrors(res *Restorer) *[]string {
+	var errs []string
+	res.Error = func(location string, err error) error {
+		errs = append(errs, location+": "+err.Error())
+		return nil
+	}
+	return &errs
+}
+
+// mkdirMode makes the directory dir, and those above it, with mode perm.
+func mkdirMode(t *testing.T, dir string, perm os.FileMode) {
+	t.Helper()
+	rtest.OK(t, os.MkdirAll(dir, 0o755))
+	rtest.OK(t, os.Chmod(dir, perm))
+}
+
+// checkDir checks that the directory dir has mode perm and is immutable.
+func checkDir(t *testing.T, dir string, perm os.FileMode) {
+	t.Helper()
+	fi, err := os.Lstat(dir)
+	rtest.OK(t, err)
+	rtest.Equals(t, perm, fi.Mode().Perm(), "mode of %v", dir)
+	rtest.Assert(t, isImmutable(t, dir), "%v not immutable", dir)
+}
+
+// clearImmutableTree clears the immutable flag of every regular file and
+// directory at or below dir (opening a FIFO would block).
+func clearImmutableTree(dir string) {
+	_ = filepath.Walk(dir, func(path string, fi os.FileInfo, err error) error {
+		if err == nil && (fi.Mode().IsRegular() || fi.IsDir()) {
+			clearImmutable(path)
+		}
+		return nil
+	})
 }
