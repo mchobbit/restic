@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/debug"
@@ -508,7 +509,7 @@ func (res *Restorer) removeLabel(node *data.Node, target, location string) error
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, os.ErrPermission):
+	case errors.Is(err, syscall.EACCES):
 		if res.labelsKept.count == 0 {
 			res.labelsKept.first, res.labelsKept.err = location, err
 		}

@@ -363,7 +363,7 @@ func TestRestoreExactCloneFrom(t *testing.T) {
 // (EACCES wherever SELinux is active, permissive too), which a label-less
 // snapshot meets on every file, is one error for the restore, at the first
 // file, naming it and how many there were; any other failure is an error
-// for each file, naming it.
+// for each file, naming it: EPERM too, which isn't SELinux's refusal.
 func TestRestoreExactLabelNotRemoved(t *testing.T) {
 	defer func(orig func(string) error) { removeSELinuxLabel = orig }(removeSELinuxLabel)
 	repo := repository.TestRepository(t)
@@ -379,7 +379,8 @@ func TestRestoreExactLabelNotRemoved(t *testing.T) {
 		errors []string
 		says   []string
 	}{
-		{"refused", os.ErrPermission, []string{sep + "f"}, []string{"SELinux labels", "3 files in all", "f: permission denied"}},
+		{"refused", syscall.EACCES, []string{sep + "f"}, []string{"SELinux labels", "3 files in all", "f: permission denied"}},
+		{"not permitted", syscall.EPERM, []string{sep + "f", sep + "g", sep + "h"}, []string{"SELinux label the snapshot", "operation not permitted"}},
 		{"failed", syscall.EIO, []string{sep + "f", sep + "g", sep + "h"}, []string{"SELinux label the snapshot", "input/output error"}},
 	} {
 		removeSELinuxLabel = func(path string) error {
