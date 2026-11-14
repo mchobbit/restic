@@ -215,7 +215,7 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   first entry the restore makes, removes or renames in it, and gets back in the last pass its node's, or those it had where
   its node has none (the target, which keeps its own metadata, those it
   had).  One the last pass doesn't get to (the restore stops early: an
-  error, cancelled; or `--delete` can't empty it) gets back those it had,
+  error that stops it, cancelled) gets back those it had,
   which a node without options can't give.  A
   regular file's go on also as soon as the restore creates it, while it is
   empty, since XFS takes an extent size hint on no file with data
@@ -337,10 +337,16 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   open (`O_RDONLY|O_NOFOLLOW|O_NONBLOCK`) from before its flags come off,
   and they go back on it through that descriptor once the name is gone
   (`fchflags(2)` on the BSDs, the ioctls below on Linux): its other names,
-  outside the target too, keep them.  `--delete` never clears flags, under
-  `--exact` too: a protected file it would remove stays, with the error,
-  as in stock restic (the directory it is removed from loses its own, as
-  for any change).  The flags cleared: on FreeBSD immutable, append-only and undeletable, the owner's and
+  outside the target too, keep them.  `--delete` (under `--exact` too)
+  clears no flags of what it removes, as in stock restic: an entry
+  protected on its own stays, with an error for it, and the directory's
+  other entries the snapshot hasn't got are still removed; the directory
+  (which loses its own flags for the removals, as for any change) still
+  gets its metadata, and its flags in the late pass.  But a name of a file
+  another name of which the restore removed or renamed over (as above),
+  clearing its flags for that, loses them again: they were the restore's
+  to manage.  It is removed, held open as above, and the file's other
+  names, outside the target too, get them back.  The flags cleared: on FreeBSD immutable, append-only and undeletable, the owner's and
   the system's (`uchg`, `uappnd`, `uunlnk`, `schg`, `sappnd`, `sunlnk`), and
   ZFS's DOS read-only (`urdonly`), which refuses writes too; on NetBSD and
   OpenBSD `uchg`, `uappnd`, `schg`, `sappnd`; on DragonFly those and
@@ -637,7 +643,7 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   cleared, so nothing is put back on a file left shared or the other
   names of one replaced.  A hard-linked symlink's flags on the BSDs (it
   can't be held open) are put back by path, which its other names don't
-  get once that name is gone.  On UFS and FFS mounted with atimes the
+  get once that name is gone (nothing is there then: not an error).  On UFS and FFS mounted with atimes the
   BSD tests that a second `--exact` run moves no ctime compare inodes
   alone (the restore's own reads move atimes, above).
 
@@ -686,6 +692,20 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   entries and metadata matched was given its metadata and flags again,
   moving its ctime each run; and an `EPERM` from removing a label folded
   into the once-per-restore SELinux error, which is `EACCES`'s alone.
+
+  0.19.1+backotter.11 fixed, after a review of .10: `--delete` (plain or
+  under `--exact`) failing on an unexpected name of a file the restore
+  replaced, which had its flags back (an installed FreeBSD's `schg`
+  hard-link sets, `chpass`/`chfn`/`chsh` and `passwd`/`yppasswd`, larger
+  than the snapshot's): such a name is removed again, as in .9, and the
+  file's other names keep the flags; `--delete` stopping at the first
+  entry it couldn't remove, leaving the directory's others; and, from .9,
+  such a directory then getting neither its metadata (mode, owner,
+  times, ACLs, extended attributes) nor the restricting flags that came
+  off for the removals.  On the BSDs a symlink with flags replaced by
+  another was an error (putting the flags back by path found nothing),
+  though the restore succeeded.  A failure to put back the flags of a
+  file whose contents weren't backed up was reported twice.
 - The version reads `X.Y.Z+backotter.N`, so `restic version` and every
   snapshot's program version say which build made it.
 
