@@ -2686,7 +2686,7 @@ func TestMetadataBackupWarning(t *testing.T) {
 	filename := filepath.Join(tempdir, "file")
 	repo := repository.TestRepository(t)
 
-	arch := New(repo, fs.Local{}, Options{})
+	arch := New(repo, fs.NewLocal(), Options{})
 	var errs []error
 	arch.Error = func(item string, err error) error {
 		errs = append(errs, err)
@@ -2731,7 +2731,7 @@ func TestSaveUnread(t *testing.T) {
 	filename := filepath.Join(tempdir, "file")
 	repo := repository.TestRepository(t)
 
-	arch := New(repo, fs.Local{}, Options{})
+	arch := New(repo, fs.NewLocal(), Options{})
 	var errs []error
 	arch.Error = func(item string, err error) error {
 		errs = append(errs, err)
@@ -2764,7 +2764,7 @@ func TestSaveUnread(t *testing.T) {
 func TestFileChangedUnread(t *testing.T) {
 	filename := filepath.Join(t.TempDir(), "file")
 	save(t, filename, []byte{})
-	fs := &fs.Local{}
+	fs := fs.NewLocal()
 	fi, err := fs.Lstat(filename)
 	rtest.OK(t, err)
 	node := nodeFromFile(t, fs, filename)

@@ -555,7 +555,9 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   file with other links by a new one before writing it, but kept the
   blobs that still matched out of the new file: the whole group came back
   with NULs where they were, or empty (when only its size was wrong), with
-  no error.  Stock restic has the same bug.  rustic-bko was right.
+  no error.  Stock restic had the same bug until 0.20.0 (c4f9e5060,
+  #22086, which this branch now takes instead of its own fix); rustic-bko
+  was right.
 - **`restore --exact`, `--clone-from PATH=DIR`, `--target-metadata`**,
   restore-side only, as rustic-bko's (0.11.4+backotter.11, rustic_core
   `commands/restore/exact.rs`), for bko-holt load's shared btrfs snapshots
@@ -768,7 +770,8 @@ own addition, made after that plan with the sparse-file work (batch 3).
   their user and group names have on the target instead; rustic-bko, as
   stock rustic, maps names by default, and `--numeric-id` gives the numeric
   IDs (BackOtter passes it).  A name that is empty or unknown there falls
-  back to the saved ID, never to 0.  A restore not running as root ignores the
+  back to the saved ID, never to 0 (in restic since 0.20.0 upstream's own
+  rule, 5cda063cb, #22185, with a warning per name).  A restore not running as root ignores the
   ownership it can't set (`EPERM`, `EACCES`), as stock restic does, and so
   does rustic-bko, which warned about each file (the root-owned directories
   above the restored path, say); any other metadata it isn't permitted to set (`EPERM`, `EACCES`:
@@ -1033,17 +1036,26 @@ copy of the tree, whatever `RESTIC_COMMIT` says:
     # set internal/global/global.go's Version to "NEW+backotter.1"
     git push --force-with-lease origin backotter
 
+The last move, from v0.19.1 to v0.20.0 (2026-11-22, Go 1.26.10 as
+v0.20.0's go.mod asks), dropped the cherry-picks below (all in v0.20.0)
+and this branch's own fix for a changed hard-linked file (upstream's
+c4f9e5060 does the same), and took upstream's `--ownership-by-name`
+fallback (5cda063cb) for the one this branch had.  What upstream moved
+under the patches: `PreallocateFile` and `TempFile` went to
+`internal/fileio` (the btrfs/bcachefs allocation rule, S5, is now
+`internal/fileio/fsalloc`, used by it and by `fs.FillHoles`); the file
+saver reads through `restic.Chunker` (a file with holes is read through
+`fs.SkipHoles`, as before); the restorer's progress actions are its own
+(`restorer.ActionFile*`), and its zero chunk no longer decides sparseness
+here (`newFileRestorer` ignores it); `fs.Local` and `archiver.ToNoder`
+are unexported (`fs.NewLocal()`).
+
 ## Upstream fixes between releases
 
 Bugfixes upstream has merged but not yet released are cherry-picked onto
 `backotter` with `git cherry-pick -x` (the message names the upstream
 commit) and bump the `+backotter.N` suffix only.  The next release's rebase
-drops them, since the tag already holds them.  Taken so far, onto v0.19.1:
-
-- 8baffc402: a truncated key or config file is an error, not a crash (#21977);
-  its test calls `OpenKey`, as 0.19.1 names it (upstream later made it `openKey`)
-- ba802d42b: the Swift backend's password is redacted in debug logs (#22007)
-- 9a0b9e0eb: too large `--keep-within*` durations are an error (#22163)
-- 9da3b87b0: forget locks its list of failed snapshot IDs (#22100)
-- bba1b6808: prune treats a failure to list pack files as fatal; its test
-  takes 0.19.1's nil counter and `&progress.NoopPrinter{}`
+drops them, since the tag already holds them.  Taken so far, onto v0.20.0:
+none.  Onto v0.19.1 (all in v0.20.0, dropped by its rebase): 8baffc402
+(#21977), ba802d42b (#22007), 9a0b9e0eb (#22163), 9da3b87b0 (#22100),
+bba1b6808.

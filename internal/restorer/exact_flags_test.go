@@ -9,14 +9,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/repository"
 	rtest "github.com/restic/restic/internal/test"
-	restoreui "github.com/restic/restic/internal/ui/restore"
 	"golang.org/x/sys/unix"
 )
 
@@ -529,22 +527,6 @@ func linkedInTarget(t *testing.T, dst, outside, replaced string) []string {
 	return siblings
 }
 
-// deletionPrinter records the items a restore reports deleted.
-type deletionPrinter struct {
-	printerMock
-	mu      sync.Mutex
-	deleted []string
-}
-
-func (p *deletionPrinter) CompleteItem(action restoreui.ItemAction, item string, _ uint64) {
-	if action != restoreui.ActionDeleted {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.deleted = append(p.deleted, item)
-}
-
 // --delete that fails partway through an unexpected directory, at an entry
 // immutable on its own, reports as deleted what went before the failure,
 // and only that.
@@ -561,8 +543,8 @@ func TestRestoreDeletePartlyRemoved(t *testing.T) {
 	}
 	setImmutable(t, filepath.Join(u, "own"))
 
-	printer := &deletionPrinter{}
-	res := NewRestorer(repo, sn, Options{Delete: true, Progress: restoreui.NewProgress(printer, 0)})
+	printer := &recordingProgress{}
+	res := NewRestorer(repo, sn, Options{Delete: true, Progress: printer})
 	errs := collectErrors(res)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/restic/restic/internal/fileio"
 	rtest "github.com/restic/restic/internal/test"
 )
 
@@ -65,7 +66,7 @@ func TestNodeFillSparse(t *testing.T) {
 	// holes, but which count as blocks.
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		path, fi = create("preallocated", func(f *os.File) error {
-			if err := PreallocateFile(f, 1<<20); err != nil {
+			if err := fileio.PreallocateFile(f, 1<<20); err != nil {
 				t.Skipf("no preallocation here: %v", err)
 			}
 			return nil

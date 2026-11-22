@@ -90,10 +90,10 @@ func Readdirnames(filesystem FS, dir string, flags int) ([]string, error) {
 }
 
 // IsEmptyDir tells whether the directory at path has no entries.  It reads
-// one at most, through Local, so that reading leaves its atime alone where
+// one at most, through local, so that reading leaves its atime alone where
 // it can.
 func IsEmptyDir(path string) (bool, error) {
-	f, err := Local{}.OpenFile(path, O_RDONLY|O_DIRECTORY|O_NOFOLLOW, false)
+	f, err := local{}.OpenFile(path, O_RDONLY|O_DIRECTORY|O_NOFOLLOW, false)
 	if err != nil {
 		return false, err
 	}

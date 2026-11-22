@@ -29,7 +29,7 @@ import (
 // returns the snapshot of src (its tree, and its node for the target).
 func exactBackup(t *testing.T, repo restic.Repository, src string) (*data.Snapshot, *data.Node) {
 	t.Helper()
-	local := &fs.Local{}
+	local := fs.NewLocal()
 	arch := archiver.New(repo, local, archiver.Options{})
 	arch.WithAtime = true
 	sn, _, _, err := arch.Snapshot(context.Background(), []string{src}, archiver.SnapshotOptions{Time: time.Now()})
@@ -55,7 +55,7 @@ func inodes(t *testing.T, dir string) []string {
 		if !fi.IsDir() {
 			return
 		}
-		names, err := fs.Readdirnames(fs.Local{}, path, fs.O_NOFOLLOW)
+		names, err := fs.Readdirnames(fs.NewLocal(), path, fs.O_NOFOLLOW)
 		rtest.OK(t, err)
 		for _, name := range names {
 			walk(filepath.Join(path, name))
@@ -91,7 +91,7 @@ func readsKeepAtimes(t *testing.T, dir string) bool {
 	_, err = io.ReadAll(f)
 	rtest.OK(t, err)
 	rtest.OK(t, f.Close())
-	_, err = fs.Readdirnames(fs.Local{}, probe, fs.O_NOFOLLOW)
+	_, err = fs.Readdirnames(fs.NewLocal(), probe, fs.O_NOFOLLOW)
 	rtest.OK(t, err)
 	for _, p := range []string{file, probe} {
 		fi, err := os.Lstat(p)

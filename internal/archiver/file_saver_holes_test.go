@@ -3,16 +3,13 @@
 package archiver
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/restic/chunker"
 	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/fs"
 	"github.com/restic/restic/internal/restic"
@@ -52,10 +49,10 @@ func TestFileSaverHolesSameBlobs(t *testing.T) {
 		files = append(files, path)
 	}
 
-	s, _, ctx, wg := startFileSaver(ctx, t, fs.Local{})
+	s, _, ctx, wg := startFileSaver(ctx, t, fs.NewLocal())
 	var results []futureNode
 	for _, path := range files {
-		f, err := fs.Local{}.OpenFile(path, fs.O_RDONLY|fs.O_NOFOLLOW, false)
+		f, err := fs.NewLocal().OpenFile(path, fs.O_RDONLY|fs.O_NOFOLLOW, false)
 		test.OK(t, err)
 		results = append(results, s.Save(ctx, path, path, f, func() {}, func() {}, func(*data.Node, ItemStats) {}))
 	}
@@ -71,15 +68,15 @@ func TestFileSaverHolesSameBlobs(t *testing.T) {
 		plain, err := os.ReadFile(files[i])
 		test.OK(t, err)
 		var want restic.IDs
-		chnker := chunker.New(bytes.NewReader(plain), s.pol)
-		buf := make([]byte, chunker.MaxSize)
-		for {
-			c, err := chnker.Next(buf)
-			if err == io.EOF {
-				break
+		chnker := s.chunkerFactory.NewChunker()
+		chnker.Reset()
+		for rest := plain; len(rest) > 0; {
+			n := chnker.NextSplitPoint(rest)
+			if n < 0 {
+				n = len(rest)
 			}
-			test.OK(t, err)
-			want = append(want, restic.Hash(c.Data))
+			want = append(want, restic.Hash(rest[:n]))
+			rest = rest[n:]
 		}
 		if want == nil {
 			want = restic.IDs{}

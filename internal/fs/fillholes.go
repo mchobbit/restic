@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/restic/restic/internal/debug"
+	"github.com/restic/restic/internal/fileio/fsalloc"
 	"golang.org/x/sys/unix"
 )
 
@@ -15,7 +16,7 @@ import (
 // shows fewer blocks than its size, and then, opened read-only, SEEK_HOLE
 // finds a hole (a file on a compressed file system has few blocks and no
 // holes).  Never on ZFS, where fallocate(2) allocates nothing, nor where
-// nothing is to be allocated (allocates: btrfs but for a NOCOW file,
+// nothing is to be allocated (fsalloc.Allocates: btrfs but for a NOCOW file,
 // bcachefs), so that such a file isn't opened for writing for nothing, nor
 // counted by --dry-run.  It returns
 // the lstat for FillHoles to check the file against.  An unchanged file
@@ -41,7 +42,7 @@ func fileHoles(path string, size int64) (unix.Stat_t, bool) {
 		return st, false
 	}
 	dev := uint64(fst.Dev) //nolint:unconvert // uint32 on some architectures
-	if isOn(fd, dev, zfsSuperMagic) || !allocates(fd) {
+	if isOn(fd, dev, zfsSuperMagic) || !fsalloc.Allocates(fd) {
 		return st, false
 	}
 	return st, hasHoles(size, fst.Blocks, func() (int64, error) {
@@ -107,4 +108,15 @@ func FillHoles(path string, size int64) (bool, error) {
 		return grew, &os.PathError{Op: "fallocate", Path: path, Err: err}
 	}
 	return grew, nil
+}
+
+// ignoringEINTR makes a function call and repeats it if it returns an EINTR
+// error (as internal/fileio's, which PreallocateFile uses).
+func ignoringEINTR(fn func() error) error {
+	for {
+		err := fn()
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
 }

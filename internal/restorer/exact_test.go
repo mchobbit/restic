@@ -239,7 +239,7 @@ func exactRestoreWith(t *testing.T, res *Restorer, dst string) *Restorer {
 	defer cancel()
 	n, err := res.RestoreTo(ctx, dst)
 	rtest.OK(t, err)
-	_, err = res.VerifyFiles(ctx, dst, n, nil)
+	_, err = res.VerifyFiles(ctx, dst, n, restic.NoopCounter)
 	rtest.OK(t, err)
 	return res
 }
@@ -331,7 +331,7 @@ func TestRestoreExactCloneFrom(t *testing.T) {
 		res.CloneSources = sources
 		n, err := res.RestoreTo(ctx, dst)
 		rtest.OK(t, err)
-		_, err = res.VerifyFiles(ctx, dst, n, nil)
+		_, err = res.VerifyFiles(ctx, dst, n, restic.NoopCounter)
 		rtest.OK(t, err)
 		for name, want := range map[string]string{"pkg": "package v2", "cfg": "old config!"} {
 			data, err := os.ReadFile(filepath.Join(dst, name))

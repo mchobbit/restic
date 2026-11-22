@@ -374,7 +374,7 @@ func (res *Restorer) metadataMatches(node *data.Node, target string) bool {
 // nodeNow returns what a backup with real access times would record for
 // what is at target now, if it can all be read.
 func nodeNow(target string) (*data.Node, bool) {
-	f, err := fs.Local{}.OpenFile(target, fs.O_NOFOLLOW, true)
+	f, err := fs.NewLocal().OpenFile(target, fs.O_NOFOLLOW, true)
 	if err != nil {
 		return nil, false
 	}

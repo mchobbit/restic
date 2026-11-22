@@ -667,7 +667,7 @@ func (arch *Archiver) save(ctx context.Context, snPath, target string, previous 
 // av_quarantined keeps closed to root too, without its contents
 // (fs.NodeUnreadQuarantined), with a warning: the backup doesn't fail for it.
 // meta is still open for its metadata alone.
-func (arch *Archiver) saveUnread(snPath, target string, meta ToNoder, previous *data.Node, start time.Time) (futureNode, bool, error) {
+func (arch *Archiver) saveUnread(snPath, target string, meta toNoder, previous *data.Node, start time.Time) (futureNode, bool, error) {
 	// Its extended attributes can't be listed (EACCES) either: left out.
 	node, err := arch.nodeFromFileInfo(snPath, target, meta, true)
 	if err != nil {

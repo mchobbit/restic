@@ -136,7 +136,7 @@ func chunksOf(t testing.TB, r io.Reader, pol chunker.Pol) (chunks []chunkSum) {
 }
 
 func openSparse(t testing.TB, path string) (File, *data.Node) {
-	f, err := Local{}.OpenFile(path, O_RDONLY, false)
+	f, err := local{}.OpenFile(path, O_RDONLY, false)
 	rtest.OK(t, err)
 	t.Cleanup(func() { _ = f.Close() })
 	node := &data.Node{Type: data.NodeTypeFile}
@@ -192,7 +192,7 @@ func TestSkipHolesSameBytes(t *testing.T) {
 func TestSkipHolesOnlyMarked(t *testing.T) {
 	dir := rtest.TempDir(t)
 	path := sparseLayout{"holes", 1 << 20, []extent{{4096, []byte("x")}}}.create(t, dir)
-	f, err := Local{}.OpenFile(path, O_RDONLY, false)
+	f, err := local{}.OpenFile(path, O_RDONLY, false)
 	rtest.OK(t, err)
 	defer func() { _ = f.Close() }()
 

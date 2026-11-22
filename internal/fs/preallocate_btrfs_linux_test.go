@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/restic/restic/internal/fileio"
 	rtest "github.com/restic/restic/internal/test"
 	"golang.org/x/sys/unix"
 )
@@ -40,7 +41,7 @@ func TestPreallocateBtrfs(t *testing.T) {
 	}
 
 	plain, f := create("plain", false)
-	rtest.OK(t, PreallocateFile(f, size))
+	rtest.OK(t, fileio.PreallocateFile(f, size))
 	st := stat(plain)
 	rtest.Equals(t, int64(size), st.Size)
 	rtest.Assert(t, st.Blocks*512 < size, "plain file allocated: %v blocks", st.Blocks)
@@ -51,7 +52,7 @@ func TestPreallocateBtrfs(t *testing.T) {
 	rtest.Assert(t, stat(plain).Blocks*512 < size, "plain file allocated by FillHoles")
 
 	nocow, f := create("nocow", true)
-	rtest.OK(t, PreallocateFile(f, size))
+	rtest.OK(t, fileio.PreallocateFile(f, size))
 	st = stat(nocow)
 	rtest.Equals(t, int64(size), st.Size)
 	rtest.Assert(t, st.Blocks*512 >= size, "NOCOW file not allocated: %v blocks", st.Blocks)

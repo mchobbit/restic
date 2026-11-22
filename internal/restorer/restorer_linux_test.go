@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -20,7 +19,6 @@ import (
 	"github.com/restic/restic/internal/fs"
 	"github.com/restic/restic/internal/repository"
 	rtest "github.com/restic/restic/internal/test"
-	restoreui "github.com/restic/restic/internal/ui/restore"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,22 +28,6 @@ func attributesFor(attrs map[*FileAttributes]map[data.GenericAttributeType]json.
 	return func(attr *FileAttributes, _ bool) map[data.GenericAttributeType]json.RawMessage {
 		return attrs[attr]
 	}
-}
-
-// actionPrinter records the action the restore reports for each item.
-type actionPrinter struct {
-	printerMock
-	mu      sync.Mutex
-	actions map[string]restoreui.ItemAction
-}
-
-func (p *actionPrinter) CompleteItem(action restoreui.ItemAction, item string, _ uint64) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.actions == nil {
-		p.actions = make(map[string]restoreui.ItemAction)
-	}
-	p.actions[item] = action
 }
 
 // closeWrites returns the names in the directory watched by the inotify
@@ -137,13 +119,11 @@ func testRestorerFillHoles(t *testing.T, bko bool) {
 	_, err = unix.InotifyAddWatch(inotify, dst, unix.IN_CLOSE_WRITE)
 	rtest.OK(t, err)
 
-	printer := &actionPrinter{}
-	progress := restoreui.NewProgress(printer, 0)
-	res := NewRestorer(repo, sn, Options{Overwrite: OverwriteIfChanged, Progress: progress})
+	printer := &recordingProgress{}
+	res := NewRestorer(repo, sn, Options{Overwrite: OverwriteIfChanged, Progress: printer})
 	res.Warn = func(msg string) { t.Errorf("warning: %v", msg) }
 	_, err = res.RestoreTo(context.TODO(), dst)
 	rtest.OK(t, err)
-	progress.Finish()
 
 	restored, err := os.ReadFile(target)
 	rtest.OK(t, err)
@@ -152,14 +132,14 @@ func testRestorerFillHoles(t *testing.T, bko bool) {
 	writes := closeWrites(t, inotify)
 	if bko {
 		rtest.Assert(t, blocks*512 >= int64(len(content)), "holes left: %d blocks for %d bytes", blocks, len(content))
-		rtest.Equals(t, restoreui.ActionFileUpdated, printer.actions["/file"])
+		rtest.Equals(t, ActionFileUpdated, printer.actions["/file"])
 		rtest.Equals(t, []string{"file"}, writes)
 	} else {
 		rtest.Assert(t, blocks*512 < int64(len(content)), "holes filled: %d blocks for %d bytes", blocks, len(content))
-		rtest.Equals(t, restoreui.ActionFileUnchanged, printer.actions["/file"])
+		rtest.Equals(t, ActionFileUnchanged, printer.actions["/file"])
 		rtest.Equals(t, []string(nil), writes)
 	}
-	rtest.Equals(t, restoreui.ActionFileUnchanged, printer.actions["/dense"])
+	rtest.Equals(t, ActionFileUnchanged, printer.actions["/dense"])
 }
 
 // casefold is the flags attribute of a casefolded directory.

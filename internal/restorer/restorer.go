@@ -629,7 +629,7 @@ func (res *Restorer) metadataOnly(node *data.Node, target, location string, spar
 		return
 	}
 	res.opts.Progress.AddFile(node.Size)
-	res.opts.Progress.AddProgress(location, restoreui.ActionFileUpdated, node.Size, node.Size)
+	res.opts.Progress.AddProgress(location, ActionFileUpdated, node.Size, node.Size)
 }
 
 // nodeFATAttributes returns the FAT attributes node holds for this OS, and
@@ -1161,7 +1161,7 @@ func freshDir(dir string, dev uint64, budget *int) (fresh, mounts bool, err erro
 	if *budget < 0 {
 		return false, false, nil
 	}
-	f, err := fs.Local{}.OpenFile(dir, fs.O_RDONLY|fs.O_DIRECTORY|fs.O_NOFOLLOW, false)
+	f, err := fs.NewLocal().OpenFile(dir, fs.O_RDONLY|fs.O_DIRECTORY|fs.O_NOFOLLOW, false)
 	if err != nil {
 		return false, false, err
 	}
@@ -1282,9 +1282,9 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 	writeFile := func(node *data.Node, target, location string, matches *fileState, sparse, unread bool) error {
 		res.opts.Progress.AddFile(node.Size)
 		if res.opts.DryRun {
-			action := restoreui.ActionFileUpdated
+			action := ActionFileUpdated
 			if matches == nil {
-				action = restoreui.ActionFileRestored
+				action = ActionFileRestored
 			}
 			// immediately mark as completed
 			res.opts.Progress.AddProgress(location, action, node.Size, node.Size)
@@ -1337,9 +1337,9 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 			// the same contents (--clone-from) is cloned, not written; a
 			// clone that fails leaves the file as it was, to be written.
 			if res.cloneFromSources(node, target, location) {
-				action := restoreui.ActionFileUpdated
+				action := ActionFileUpdated
 				if matches == nil {
-					action = restoreui.ActionFileRestored
+					action = ActionFileRestored
 				}
 				res.opts.Progress.AddProgress(location, action, node.Size, node.Size)
 				res.trackFile(location, false)
