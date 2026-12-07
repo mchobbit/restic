@@ -138,6 +138,18 @@ type Archiver struct {
 
 	// for excluded items
 	ExcludedItem func(path string)
+
+	// AddFiles are the files --add-file puts in the snapshot (BackOtter,
+	// add_files.go).
+	AddFiles []AddFile
+
+	// added says, by directory and name in the snapshot, what --add-file
+	// puts there; addedPlaced, whether each PATH got into the snapshot.
+	// Set by Snapshot, used by the goroutine that walks the targets.
+	added       map[string]map[string]*addedEntry
+	addedPlaced map[string]bool
+	// addedErr is the first --add-file error, which Snapshot returns.
+	addedErr error
 }
 
 // Flags for the ChangeIgnoreFlags bitfield.
@@ -347,6 +359,20 @@ func (arch *Archiver) saveDir(ctx context.Context, snPath string, dir string, me
 
 	var lastExcluded string
 
+	// BackOtter: what --add-file puts here, merged in by name.
+	added := arch.addedNames(snPath)
+	addBefore := func(name string, inclusive bool) error {
+		for len(added) > 0 && (added[0] < name || inclusive && added[0] == name) {
+			fn, err := arch.saveAdded(ctx, snPath, added[0])
+			if err != nil {
+				return err
+			}
+			nodes = append(nodes, fn)
+			added = added[1:]
+		}
+		return nil
+	}
+
 	for _, name := range names {
 		// test if context has been cancelled
 		if ctx.Err() != nil {
@@ -358,6 +384,10 @@ func (arch *Archiver) saveDir(ctx context.Context, snPath string, dir string, me
 			// Skip duplicate directory entry if it was already excluded.
 			// This avoids printing errors about duplicate directory entries even though the entry in question is ignored.
 			continue
+		}
+
+		if err := addBefore(name, false); err != nil {
+			return futureNode{}, err
 		}
 
 		pathname := arch.FS.Join(dir, name)
@@ -374,6 +404,10 @@ func (arch *Archiver) saveDir(ctx context.Context, snPath string, dir string, me
 			err = arch.error(pathname, err)
 			if err == nil {
 				// ignore error
+				// BackOtter: not in the backup, so --add-file's goes there.
+				if err := addBefore(name, true); err != nil {
+					return futureNode{}, err
+				}
 				continue
 			}
 
@@ -382,10 +416,33 @@ func (arch *Archiver) saveDir(ctx context.Context, snPath string, dir string, me
 
 		if excluded {
 			lastExcluded = name
+			// BackOtter: excluded, so --add-file's goes there.
+			if err := addBefore(name, true); err != nil {
+				return futureNode{}, err
+			}
 			continue
 		}
 
+		// BackOtter: a PATH of --add-file's in the backup is refused; a
+		// directory it would make that the backup has is the backup's own
+		// (save merged into it what goes below).
+		if len(added) > 0 && added[0] == name {
+			if arch.addedIsFile(snPath, name) {
+				return futureNode{}, arch.addedConflict(snItem)
+			}
+			added = added[1:]
+		}
+
 		nodes = append(nodes, fn)
+	}
+
+	for len(added) > 0 {
+		fn, err := arch.saveAdded(ctx, snPath, added[0])
+		if err != nil {
+			return futureNode{}, err
+		}
+		nodes = append(nodes, fn)
+		added = added[1:]
 	}
 
 	fn := arch.treeSaver.Save(ctx, snPath, dir, treeNode, nodes, complete)
@@ -747,6 +804,20 @@ func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, 
 	finder := data.NewTreeFinder(previous)
 	defer finder.Close()
 
+	// BackOtter: what --add-file puts here, merged in by name (as saveDir).
+	added := arch.addedNames(snPath)
+	addBefore := func(name string, inclusive bool) error {
+		for len(added) > 0 && (added[0] < name || inclusive && added[0] == name) {
+			fn, err := arch.saveAdded(ctx, snPath, added[0])
+			if err != nil {
+				return err
+			}
+			nodes = append(nodes, fn)
+			added = added[1:]
+		}
+		return nil
+	}
+
 	// iterate over the nodes of atree in lexicographic (=deterministic) order
 	for _, name := range nodeNames {
 		subatree := atree.Nodes[name]
@@ -754,6 +825,10 @@ func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, 
 		// test if context has been cancelled
 		if ctx.Err() != nil {
 			return futureNode{}, 0, ctx.Err()
+		}
+
+		if err := addBefore(name, false); err != nil {
+			return futureNode{}, 0, err
 		}
 
 		// this is a leaf node
@@ -770,15 +845,35 @@ func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, 
 				err = arch.error(subatree.Path, err)
 				if err == nil {
 					// ignore error
+					if err := addBefore(name, true); err != nil {
+						return futureNode{}, 0, err
+					}
 					continue
 				}
 				return futureNode{}, 0, err
 			}
 
-			if !excluded {
-				nodes = append(nodes, fn)
+			if excluded {
+				if err := addBefore(name, true); err != nil {
+					return futureNode{}, 0, err
+				}
+				continue
 			}
+			if len(added) > 0 && added[0] == name {
+				if arch.addedIsFile(snPath, name) {
+					return futureNode{}, 0, arch.addedConflict(pathname)
+				}
+				added = added[1:]
+			}
+			nodes = append(nodes, fn)
 			continue
+		}
+
+		if len(added) > 0 && added[0] == name {
+			if arch.addedIsFile(snPath, name) {
+				return futureNode{}, 0, arch.addedConflict(join(snPath, name))
+			}
+			added = added[1:]
 		}
 
 		snItem := join(snPath, name) + "/"
@@ -811,6 +906,15 @@ func (arch *Archiver) saveTree(ctx context.Context, snPath string, atree *tree, 
 		}
 
 		nodes = append(nodes, fn)
+	}
+
+	for len(added) > 0 {
+		fn, err := arch.saveAdded(ctx, snPath, added[0])
+		if err != nil {
+			return futureNode{}, 0, err
+		}
+		nodes = append(nodes, fn)
+		added = added[1:]
 	}
 
 	fn := arch.treeSaver.Save(ctx, snPath, atree.FileInfoPath, node, nodes, complete)
@@ -952,6 +1056,11 @@ func (arch *Archiver) Snapshot(ctx context.Context, targets []string, opts Snaps
 		return nil, restic.ID{}, nil, err
 	}
 
+	// BackOtter: --add-file's, checked before anything is backed up.
+	if err := arch.prepareAdded(targets); err != nil {
+		return nil, restic.ID{}, nil, err
+	}
+
 	var rootTreeID restic.ID
 
 	err = arch.Repo.WithBlobUploader(ctx, func(ctx context.Context, uploader restic.BlobSaverWithAsync) error {
@@ -972,6 +1081,11 @@ func (arch *Archiver) Snapshot(ctx context.Context, targets []string, opts Snaps
 			fnr := fn.take(wgCtx)
 			if fnr.err != nil {
 				return fnr.err
+			}
+			// BackOtter: every --add-file PATH is in it, or no snapshot.
+			// Checked once the tree is saved, so nothing is in flight.
+			if err := arch.checkAddedPlaced(); err != nil {
+				return err
 			}
 
 			if wgCtx.Err() != nil {
@@ -997,6 +1111,11 @@ func (arch *Archiver) Snapshot(ctx context.Context, targets []string, opts Snaps
 		return nil
 	})
 	if err != nil {
+		// BackOtter: an --add-file refusal, not the "context canceled"
+		// of a blob save it stopped.
+		if arch.addedErr != nil {
+			err = arch.addedErr
+		}
 		return nil, restic.ID{}, nil, err
 	}
 

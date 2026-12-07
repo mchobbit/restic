@@ -728,6 +728,35 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   hard-linked file cleared by path losing its flags on its other names
   without an error; and an entry `--delete` removed only part of reporting
   nothing deleted.
+- **`backup --add-file PATH=FILE`** (repeatable), as rustic-bko's
+  (rustic_core `archiver/add_files.rs`), for BackOtter's backup off Linux,
+  which can't stage its `/.bko-holt/system.json` and LUKS2 headers beside
+  the system's files in a private mount namespace
+  (`internal/archiver/add_files.go`).  It puts the regular file FILE, read
+  from outside the backup's targets, at PATH in the snapshot; nothing is
+  mounted or written:
+  - PATH (split at the first `=`) is absolute, with no empty, `.` or `..`
+    part, and strictly below one of the targets (the deepest wins; a
+    relative target is made absolute, as the archiver names it).  A PATH
+    given twice, or below another PATH, is refused.
+  - FILE must be a regular file by `lstat`, and again once opened
+    (`O_NOFOLLOW`); its node is `NodeFromFileInfo`'s, as any file's (mode,
+    owner, times, extended attributes, BackOtter's attributes), named
+    PATH's last part.
+  - The directories on PATH's way the backup hasn't are made: mode
+    `os.ModeDir|0700`, the uid, gid, user and group of the first FILE
+    below them (by PATH), and its mtime as their mtime, atime and ctime.
+    A directory the backup has keeps its own node.
+  - `saveDir` and `saveTree` merge the added names into their sorted
+    lists, so trees stay ordered.  A PATH the backup has, or one with a
+    non-directory of the backup on its way, fails the backup before a
+    snapshot is saved; an entry an exclude or an ignored read error left
+    out is no conflict.
+  - An added file is never taken from the parent snapshot: it is read
+    every backup and counted as new.
+  - Refused with `--stdin` and `--stdin-from-command`, and on Windows.
+  Tests: `internal/archiver/add_files_test.go`.  Unreleased: waits for
+  the next release round (0.20.0+backotter.2).
 - The version reads `X.Y.Z+backotter.N`, so `restic version` and every
   snapshot's program version say which build made it.
 

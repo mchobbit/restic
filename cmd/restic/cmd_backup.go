@@ -96,6 +96,7 @@ type BackupOptions struct {
 	ReadConcurrency   uint
 	NoScan            bool
 	SkipIfUnchanged   bool
+	AddFiles          []string // BackOtter: --add-file PATH=FILE
 
 	readConcurrencyFlag *pflag.Flag
 }
@@ -140,6 +141,7 @@ func (opts *BackupOptions) AddFlags(f *pflag.FlagSet) {
 		f.BoolVar(&opts.ExcludeCloudFiles, "exclude-cloud-files", false, "excludes online-only cloud files (such as OneDrive, iCloud drive, …)")
 	}
 	f.BoolVar(&opts.SkipIfUnchanged, "skip-if-unchanged", false, "skip snapshot creation if identical to parent snapshot")
+	f.StringArrayVar(&opts.AddFiles, "add-file", nil, "add the regular file FILE, read from outside the backed-up paths, at PATH in the snapshot, with FILE's own metadata, given as `PATH=FILE` (can be specified multiple times); PATH must be below a backup target and not in the backup; missing directories on its way are made with mode 0700")
 
 	opts.readConcurrencyFlag = f.Lookup("read-concurrency")
 
@@ -324,9 +326,28 @@ func (opts BackupOptions) Check(gopts global.Options, args []string) error {
 		if len(args) > 0 && !opts.StdinCommand {
 			return errors.Fatal("--stdin was specified and files/dirs were listed as arguments")
 		}
+		if len(opts.AddFiles) > 0 {
+			return errors.Fatal("--add-file can't be used with --stdin or --stdin-from-command")
+		}
+	}
+	if _, err := opts.addFiles(); err != nil {
+		return err
 	}
 
 	return nil
+}
+
+// addFiles parses --add-file's values (BackOtter).
+func (opts BackupOptions) addFiles() ([]archiver.AddFile, error) {
+	var adds []archiver.AddFile
+	for _, s := range opts.AddFiles {
+		a, err := archiver.ParseAddFile(s)
+		if err != nil {
+			return nil, err
+		}
+		adds = append(adds, a)
+	}
+	return adds, nil
 }
 
 // collectRejectByNameFuncs returns a list of all functions which may reject data
@@ -668,6 +689,10 @@ func runBackup(ctx context.Context, opts BackupOptions, gopts global.Options, te
 	arch.SelectByName = selectByNameFilter
 	arch.Select = selectFilter
 	arch.WithAtime = opts.WithAtime
+	arch.AddFiles, err = opts.addFiles()
+	if err != nil {
+		return err
+	}
 
 	arch.Error = func(item string, err error) error {
 		success = false
