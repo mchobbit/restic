@@ -148,7 +148,13 @@ type Archiver struct {
 	// Set by Snapshot, used by the goroutine that walks the targets.
 	added       map[string]map[string]*addedEntry
 	addedPlaced map[string]bool
-	// addedErr is the first --add-file error, which Snapshot returns.
+	// addedFiles are the FILEs, as the file saver names them (its
+	// target): read-only once Snapshot set them, so the tree saver's
+	// goroutines read them too.
+	addedFiles map[string]bool
+	// addedErr is the first --add-file error, which Snapshot returns;
+	// addedMu guards it (the tree saver sets it too).
+	addedMu  sync.Mutex
 	addedErr error
 }
 
@@ -1030,7 +1036,8 @@ func (arch *Archiver) runWorkers(ctx context.Context, wg *errgroup.Group, upload
 	arch.fileSaver.CompleteBlob = arch.CompleteBlob
 	arch.fileSaver.NodeFromFileInfo = arch.nodeFromFileInfo
 
-	arch.treeSaver = newTreeSaver(ctx, wg, arch.Options.SaveTreeConcurrency, uploader, arch.Error)
+	// BackOtter: an --add-file FILE that can't be read fails the backup.
+	arch.treeSaver = newTreeSaver(ctx, wg, arch.Options.SaveTreeConcurrency, uploader, arch.treeSaverError)
 }
 
 func (arch *Archiver) stopWorkers() {
@@ -1113,8 +1120,8 @@ func (arch *Archiver) Snapshot(ctx context.Context, targets []string, opts Snaps
 	if err != nil {
 		// BackOtter: an --add-file refusal, not the "context canceled"
 		// of a blob save it stopped.
-		if arch.addedErr != nil {
-			err = arch.addedErr
+		if aerr := arch.firstAddedErr(); aerr != nil {
+			err = aerr
 		}
 		return nil, restic.ID{}, nil, err
 	}

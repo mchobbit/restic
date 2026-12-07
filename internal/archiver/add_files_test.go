@@ -268,3 +268,116 @@ func TestAddFileExcluded(t *testing.T) {
 		"a": TestFile{Content: "a"},
 	})
 }
+
+// addedFaultFS is the local file system, but FILE, the one --add-file adds,
+// fails as told: each read once it is open (failRead), or each open after
+// the first (vanish: removed between the checks and the save).
+type addedFaultFS struct {
+	fs.FS
+	file string
+	// byBase: file is a base name, not the path.
+	byBase   bool
+	failRead bool
+	vanish   bool
+	opens    int
+}
+
+type failingReadFile struct{ fs.File }
+
+func (f failingReadFile) Read([]byte) (int, error) {
+	return 0, errors.New("input/output error (a bad sector)")
+}
+
+func (fsys *addedFaultFS) OpenFile(name string, flag int, metadataOnly bool) (fs.File, error) {
+	if name != fsys.file && !(fsys.byBase && filepath.Base(name) == fsys.file) {
+		return fsys.FS.OpenFile(name, flag, metadataOnly)
+	}
+	fsys.opens++
+	if fsys.vanish && fsys.opens > 1 {
+		return nil, &os.PathError{Op: "open", Path: name, Err: os.ErrNotExist}
+	}
+	f, err := fsys.FS.OpenFile(name, flag, metadataOnly)
+	if err != nil || !fsys.failRead {
+		return f, err
+	}
+	return failingReadFile{f}, nil
+}
+
+// An added FILE that can't be read while it is saved fails the backup, no
+// snapshot saved, though the backup command's error handler only warns
+// about a file of the backup's own and goes on.
+func TestAddFileReadErrorFails(t *testing.T) {
+	skipOnWindows(t)
+	src := TestDir{
+		"a": TestFile{Content: "a"},
+	}
+	sys := addedTestFile(t, "system.json", "s", time.Now())
+
+	for _, test := range []struct {
+		name     string
+		failRead bool
+		vanish   bool
+	}{
+		{"a read error", true, false},
+		{"gone before the save", false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tempdir, repo := prepareTempdirRepoSrc(t, src)
+			defer rtest.Chdir(t, tempdir)()
+			fsys := &addedFaultFS{FS: fs.NewLocal(), file: sys, failRead: test.failRead, vanish: test.vanish}
+			arch := New(repo, fs.Track{FS: fsys}, Options{})
+			var warned []string
+			arch.Error = func(item string, err error) error {
+				warned = append(warned, item)
+				return nil
+			}
+			arch.AddFiles = []AddFile{{"/.bko-holt/system.json", sys}}
+			sn, _, _, err := arch.Snapshot(t.Context(), []string{"."}, SnapshotOptions{Time: time.Now()})
+			rtest.Assert(t, err != nil, "no error, snapshot %v", sn)
+			rtest.Assert(t, errors.IsFatal(err), "not fatal: %v", err)
+			rtest.Assert(t, strings.Contains(err.Error(), "--add-file: can't read "+sys), "error %q", err)
+			rtest.Assert(t, !strings.Contains(err.Error(), "context canceled"), "error %q", err)
+			for _, w := range warned {
+				rtest.Assert(t, w != sys, "only warned about %v", w)
+			}
+		})
+	}
+
+	// A file of the backup's own that can't be read is still only warned
+	// about.
+	tempdir, repo := prepareTempdirRepoSrc(t, src)
+	defer rtest.Chdir(t, tempdir)()
+	fsys := &addedFaultFS{FS: fs.NewLocal(), file: "a", byBase: true, failRead: true}
+	arch := New(repo, fs.Track{FS: fsys}, Options{})
+	var warned []string
+	arch.Error = func(item string, err error) error {
+		warned = append(warned, item)
+		return nil
+	}
+	arch.AddFiles = []AddFile{{"/.bko-holt/system.json", sys}}
+	sn, _, _, err := arch.Snapshot(t.Context(), []string{"."}, SnapshotOptions{Time: time.Now()})
+	rtest.OK(t, err)
+	rtest.Assert(t, len(warned) == 1 && filepath.Base(warned[0]) == "a", "warned about %v", warned)
+	rtest.Equals(t, uint64(1), nodeAt(t, repo, sn, "/.bko-holt/system.json").Size)
+}
+
+// The first FILE below a made directory is the first by PATH's parts, as
+// rustic-bko has it: /x/a/g before /x/a-b/f.
+func TestAddFileMadeDirOrder(t *testing.T) {
+	skipOnWindows(t)
+	src := TestDir{"a": TestFile{Content: "a"}}
+	mtime := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	f := addedTestFile(t, "f", "f", mtime)
+	g := addedTestFile(t, "g", "g", mtime.Add(time.Hour))
+	tempdir, repo := prepareTempdirRepoSrc(t, src)
+	defer rtest.Chdir(t, tempdir)()
+	arch := New(repo, fs.Track{FS: fs.NewLocal()}, Options{})
+	arch.AddFiles = []AddFile{{"/x/a-b/f", f}, {"/x/a/g", g}}
+	sn, _, _, err := arch.Snapshot(t.Context(), []string{"."}, SnapshotOptions{Time: time.Now()})
+	rtest.OK(t, err)
+	d := nodeAt(t, repo, sn, "/x")
+	rtest.Assert(t, d.ModTime.Equal(mtime.Add(time.Hour)), "/x's mtime %v, want g's", d.ModTime)
+	rtest.Assert(t, addPathLess("/x/a/g", "/x/a-b/f"), "order")
+	rtest.Assert(t, !addPathLess("/x/a-b/f", "/x/a/g"), "order")
+	rtest.Assert(t, addPathLess("/a", "/a.b") && addPathLess("/a/x", "/a.b"), "order")
+}

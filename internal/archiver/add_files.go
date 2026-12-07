@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -77,6 +78,14 @@ type addedEntry struct {
 	owner *data.Node
 }
 
+// addPathLess orders --add-file PATHs by their parts, as rustic-bko orders
+// them (Rust's Path::cmp): "/x/a/g" before "/x/a-b/f", though "-" sorts
+// before "/" as a string.  The first FILE below a made directory, which
+// gives it its owner and times, is the same in both.
+func addPathLess(a, b string) bool {
+	return slices.Compare(strings.Split(a, "/"), strings.Split(b, "/")) < 0
+}
+
 // under reports whether p is below root, both slash-separated tree paths.
 func under(p, root string) bool {
 	if root == "/" {
@@ -93,7 +102,10 @@ func under(p, root string) bool {
 func (arch *Archiver) prepareAdded(targets []string) error {
 	arch.added = nil
 	arch.addedPlaced = nil
+	arch.addedFiles = nil
+	arch.addedMu.Lock()
 	arch.addedErr = nil
+	arch.addedMu.Unlock()
 	if len(arch.AddFiles) == 0 {
 		return nil
 	}
@@ -101,7 +113,7 @@ func (arch *Archiver) prepareAdded(targets []string) error {
 		return errors.Fatal("--add-file: not on Windows")
 	}
 	adds := append([]AddFile(nil), arch.AddFiles...)
-	sort.Slice(adds, func(i, j int) bool { return adds[i].Path < adds[j].Path })
+	sort.Slice(adds, func(i, j int) bool { return addPathLess(adds[i].Path, adds[j].Path) })
 	for i, a := range adds {
 		if err := checkAddPath(a.Path); err != nil {
 			return err
@@ -121,6 +133,7 @@ func (arch *Archiver) prepareAdded(targets []string) error {
 
 	arch.added = make(map[string]map[string]*addedEntry)
 	arch.addedPlaced = make(map[string]bool)
+	arch.addedFiles = make(map[string]bool)
 	put := func(p string, e *addedEntry) {
 		dir, name := path.Dir(p), path.Base(p)
 		if arch.added[dir] == nil {
@@ -149,6 +162,7 @@ func (arch *Archiver) prepareAdded(targets []string) error {
 			put(d, &addedEntry{owner: owner})
 		}
 		arch.addedPlaced[a.Path] = false
+		arch.addedFiles[a.File] = true
 	}
 	return nil
 }
@@ -204,13 +218,37 @@ func (arch *Archiver) addedConflict(p string) error {
 
 // addedFailed keeps the first --add-file error for Snapshot to return:
 // once it cancels the backup, a blob save in flight fails with "context
-// canceled", and that error, not this one, would end the backup.  Only
-// the goroutine that walks the targets calls it.
+// canceled", and that error, not this one, would end the backup.  The
+// goroutine that walks the targets calls it, and the tree saver's.
 func (arch *Archiver) addedFailed(err error) error {
+	arch.addedMu.Lock()
+	defer arch.addedMu.Unlock()
 	if arch.addedErr == nil {
 		arch.addedErr = err
 	}
 	return err
+}
+
+// firstAddedErr is the first --add-file error, or nil.
+func (arch *Archiver) firstAddedErr() error {
+	arch.addedMu.Lock()
+	defer arch.addedMu.Unlock()
+	return arch.addedErr
+}
+
+// treeSaverError is the tree saver's error handler: arch.Error's, but a
+// file it couldn't save whose name (the file saver's target) is an
+// --add-file FILE fails the backup, so no snapshot is saved without it.
+// arch.Error (the backup command's warns, and goes on) would leave it out.
+// A file of the backup's own of that name fails it too: it is FILE.
+func (arch *Archiver) treeSaverError(item string, err error) error {
+	if arch.addedFiles[item] && !errors.Is(err, context.Canceled) {
+		return arch.addedFailed(errors.Fatalf("--add-file: can't read %v: %v", item, err))
+	}
+	if arch.Error == nil {
+		return err
+	}
+	return arch.Error(item, err)
 }
 
 // checkAddedPlaced fails when an --add-file PATH didn't get into the
@@ -269,13 +307,15 @@ func (arch *Archiver) saveAdded(ctx context.Context, snPath, name string) (futur
 
 // saveAddedFile saves file, an --add-file FILE, at snItem.
 func (arch *Archiver) saveAddedFile(ctx context.Context, snItem, file string, start time.Time) (futureNode, error) {
+	// Its errors go through addedFailed, so the backup ends with them,
+	// not with the "context canceled" of what they stopped.
 	meta, err := arch.FS.OpenFile(file, fs.O_NOFOLLOW, true)
 	if err != nil {
-		return futureNode{}, errors.Fatalf("--add-file: can't read %v: %v", file, err)
+		return futureNode{}, arch.addedFailed(errors.Fatalf("--add-file: can't read %v: %v", file, err))
 	}
 	fail := func(err error) (futureNode, error) {
 		_ = meta.Close()
-		return futureNode{}, err
+		return futureNode{}, arch.addedFailed(err)
 	}
 	// Its lstat, then (as save does) the open file's fstat: a regular file
 	// both times, so nothing else is opened, and no FIFO blocks.

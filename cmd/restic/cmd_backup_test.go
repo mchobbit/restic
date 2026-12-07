@@ -12,6 +12,7 @@ import (
 
 	"github.com/restic/restic/internal/errors"
 	"github.com/restic/restic/internal/fs"
+	"github.com/restic/restic/internal/global"
 	rtest "github.com/restic/restic/internal/test"
 	"github.com/spf13/pflag"
 )
@@ -173,4 +174,31 @@ func TestBackupSizeScan(t *testing.T) {
 	rtest.Assert(t, !sizeScan(BackupOptions{NoScan: true}), "scan with --no-scan")
 	rtest.Assert(t, !sizeScan(BackupOptions{NoScan: true, WithAtime: true}), "scan with --no-scan --with-atime")
 	rtest.Equals(t, fs.ListingKeepsAtimes, sizeScan(BackupOptions{WithAtime: true}))
+}
+
+// BackOtter: --add-file's checks before anything is backed up.
+func TestBackupCheckAddFile(t *testing.T) {
+	gopts := global.Options{Password: "pw"}
+	ok := BackupOptions{AddFiles: []string{"/.bko-holt/system.json=/run/bko/system.json", "/a=b=c"}}
+	rtest.OK(t, ok.Check(gopts, []string{"/"}))
+	adds, err := ok.addFiles()
+	rtest.OK(t, err)
+	rtest.Equals(t, 2, len(adds))
+	rtest.Equals(t, "b=c", adds[1].File)
+
+	for _, test := range []struct {
+		opts BackupOptions
+		want string
+	}{
+		{BackupOptions{AddFiles: []string{"/a"}}, "not PATH=FILE"},
+		{BackupOptions{AddFiles: []string{"a=b"}}, "PATH must be absolute"},
+		{BackupOptions{AddFiles: []string{"/a="}}, "no FILE"},
+		{BackupOptions{Stdin: true, AddFiles: []string{"/a=b"}}, "can't be used with --stdin"},
+		{BackupOptions{StdinCommand: true, AddFiles: []string{"/a=b"}}, "can't be used with --stdin"},
+	} {
+		err := test.opts.Check(gopts, nil)
+		rtest.Assert(t, err != nil, "%v: no error", test.opts.AddFiles)
+		rtest.Assert(t, errors.IsFatal(err), "%v: not fatal: %v", test.opts.AddFiles, err)
+		rtest.Assert(t, strings.Contains(err.Error(), test.want), "%v: error %q, want %q", test.opts.AddFiles, err, test.want)
+	}
 }

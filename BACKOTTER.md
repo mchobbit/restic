@@ -745,7 +745,9 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     PATH's last part.
   - The directories on PATH's way the backup hasn't are made: mode
     `os.ModeDir|0700`, the uid, gid, user and group of the first FILE
-    below them (by PATH), and its mtime as their mtime, atime and ctime.
+    below them (by PATH, compared part by part, as rustic-bko's
+    `Path::cmp`: `/x/a/g` before `/x/a-b/f`), and its mtime as their
+    mtime, atime and ctime.
     A directory the backup has keeps its own node.
   - `saveDir` and `saveTree` merge the added names into their sorted
     lists, so trees stay ordered.  A PATH the backup has, or one with a
@@ -754,6 +756,12 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     out is no conflict.
   - An added file is never taken from the parent snapshot: it is read
     every backup and counted as new.
+  - An added file that can't be read when it is saved (opened or read)
+    fails the backup, no snapshot saved, though the backup command's
+    error handler only warns about a file of the backup's own: the tree
+    saver's handler (`treeSaverError`) knows the FILEs.  The first
+    `--add-file` error is the one the backup ends with, not the "context
+    canceled" of what it stopped.
   - Refused with `--stdin` and `--stdin-from-command`, and on Windows.
   Tests: `internal/archiver/add_files_test.go`.  Unreleased: waits for
   the next release round (0.20.0+backotter.2).
