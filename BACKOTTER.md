@@ -763,8 +763,8 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     `--add-file` error is the one the backup ends with, not the "context
     canceled" of what it stopped.
   - Refused with `--stdin` and `--stdin-from-command`, and on Windows.
-  Tests: `internal/archiver/add_files_test.go`.  Unreleased: waits for
-  the next release round (0.20.0+backotter.2).
+  Tests: `internal/archiver/add_files_test.go`.  Since
+  0.20.0+backotter.2.
 - The version reads `X.Y.Z+backotter.N`, so `restic version` and every
   snapshot's program version say which build made it.
 
