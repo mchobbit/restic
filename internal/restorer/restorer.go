@@ -600,8 +600,9 @@ func (res *Restorer) changeDir(dir string) {
 // BackOtter, a file not marked unix.sparse had no holes at backup, so one
 // with holes now (a swap file from an interrupted restore, holes punched
 // since) gets them filled, unless --sparse.  A stock snapshot says nothing
-// about holes: such a file keeps them, as in stock restic.  Only a file
-// whose lstat shows holes is opened at all.  It is reported as updated when
+// about holes: such a file keeps them, as in stock restic.  Holes are
+// decided as a backup decides them (S3, fs.HasHolesToFill: read-only); only
+// a file with holes is opened for writing.  It is reported as updated when
 // it got blocks (or, with --dry-run, would get them), else as unchanged; a
 // failure is a warning, and a file that got blocks all the same (a partial
 // fill before ENOSPC) is reported as updated.

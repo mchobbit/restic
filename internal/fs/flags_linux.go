@@ -66,7 +66,8 @@ func nodeFillFileFlags(node *data.Node, path string, fi *ExtendedFileInfo) error
 		hole := func() (int64, error) {
 			if genericSeekHole(fd, fi.DeviceID) {
 				// SEEK_HOLE would answer the size: the file system
-				// can't answer, and the blocks decide (S3).
+				// can't answer, and the blocks decide (S3; blocks
+				// enough for the size mean no holes there).
 				return 0, unix.EOPNOTSUPP
 			}
 			hole, err := unix.Seek(fd, 0, seekHole)
@@ -75,7 +76,14 @@ func nodeFillFileFlags(node *data.Node, path string, fi *ExtendedFileInfo) error
 			}
 			return hole, err
 		}
-		if hasHoles(fi.Size, fi.Blocks, hole) {
+		gap := func() (bool, error) {
+			gap, err := fiemapGap(fd, fi.Size)
+			if err != nil {
+				debug.Log("no FIEMAP for %v: %v", path, err)
+			}
+			return gap, err
+		}
+		if hasHoles(fi.Size, fi.Blocks, hole, gap) {
 			node.SetSparse()
 		}
 	}

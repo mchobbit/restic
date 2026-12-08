@@ -12,22 +12,22 @@ import (
 )
 
 // fileHoles tells whether the regular file at path, of size bytes, has holes
-// that FillHoles can fill, by BackOtter's rule S3 (hasHoles): its lstat
-// shows fewer blocks than its size, and then, opened read-only, SEEK_HOLE
-// finds a hole (a file on a compressed file system has few blocks and no
-// holes).  Never on ZFS, where fallocate(2) allocates nothing, nor where
-// nothing is to be allocated (fsalloc.Allocates: btrfs but for a NOCOW file,
-// bcachefs), so that such a file isn't opened for writing for nothing, nor
-// counted by --dry-run.  It returns
-// the lstat for FillHoles to check the file against.  An unchanged file
-// without holes is only lstat'ed; one with few blocks is opened read-only,
-// which gives no close-write event and no ETXTBSY.
+// that FillHoles can fill, by BackOtter's rule S3 (hasHoles), as a backup
+// decides them: opened read-only, its blocks, SEEK_HOLE and, where the
+// blocks cover the size, FIEMAP say (a file on a compressed file system has
+// few blocks and no holes; one on ext4 may have holes that its extent tree's
+// blocks hide).  Never on ZFS, where fallocate(2) allocates nothing, nor
+// where nothing is to be allocated (fsalloc.Allocates: btrfs but for a NOCOW
+// file, bcachefs), so that such a file isn't opened for writing for nothing,
+// nor counted by --dry-run.  It returns the lstat for FillHoles to check the
+// file against.  The file is only opened read-only here, which gives no
+// close-write event and no ETXTBSY.
 func fileHoles(path string, size int64) (unix.Stat_t, bool) {
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {
 		return st, false
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || size <= 0 || st.Blocks*512 >= size {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || size <= 0 {
 		return st, false
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
@@ -50,6 +50,12 @@ func fileHoles(path string, size int64) (unix.Stat_t, bool) {
 			return 0, unix.EOPNOTSUPP // the blocks decide (S3)
 		}
 		return unix.Seek(fd, 0, seekHole)
+	}, func() (bool, error) {
+		gap, err := fiemapGap(fd, size)
+		if err != nil {
+			debug.Log("holes of %v: no FIEMAP: %v", path, err)
+		}
+		return gap, err
 	})
 }
 

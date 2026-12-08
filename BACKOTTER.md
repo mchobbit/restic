@@ -817,8 +817,24 @@ own addition, made after that plan with the sparse-file work (batch 3).
   and isn't an error.  The late file and inode flags stay errors (S10).
 - **S3 Which files are sparse.**  A regular file whose lstat gives `size`
   and `blocks`:
-  1. is not sparse if `size <= 0` or `blocks*512 >= size` (this covers
-     preallocated files and swap files);
+  1. is not sparse if `size <= 0`, nor, off Linux (and Android), if
+     `blocks*512 >= size`.  On Linux a file with `blocks*512 >= size` is
+     sparse only if `lseek(fd, 0, SEEK_HOLE)` finds a hole before `size`
+     and then FIEMAP (`FS_IOC_FIEMAP` over `[0, size)`, without
+     `FIEMAP_FLAG_SYNC`, page after page until `FIEMAP_EXTENT_LAST` or the
+     size) finds a gap in its extents, the tail past the last extent
+     included: every extent counts as allocated, whatever its flags
+     (unwritten, delayed allocation, unknown, ...).  ext4 and XFS count
+     their extent tree's blocks in `st_blocks`, so a file with a few holes
+     can show blocks enough for its size (mx25's `locale-archive`: nine
+     4 KiB holes).  A hole at or past the size, any SEEK_HOLE error (JFS
+     and nilfs2 aren't probed, below), or any FIEMAP error means not
+     sparse.  So a preallocated file or a swap file (unwritten extents,
+     which SEEK_HOLE may report as holes, but no gap) isn't sparse, and a
+     dense file never pays for FIEMAP.  Since 0.20.0+backotter.3 (rustic-bko:
+     rustic_core's same rule); before, `blocks*512 >= size` meant not sparse
+     everywhere.  Out of scope: UFS's indirect blocks hiding holes on the
+     BSDs, illumos and macOS (not sparse there, as before);
   2. is sparse if the OS has no SEEK_HOLE probe: the blocks decide.  Both
      tools probe on Linux (and Android), FreeBSD, macOS and illumos, and not
      on OpenBSD, NetBSD, DragonFly, Solaris or anything else.  DragonFly has
@@ -909,12 +925,13 @@ own addition, made after that plan with the sparse-file work (batch 3).
   preallocated the same way.  An existing file left as it is, because its
   contents are right, is preallocated on Linux if the snapshot is from
   BackOtter, the file is not restored sparse by S4's first condition
-  (marked, or `--sparse`) and it has holes by S3 (its lstat shows
-  `blocks*512 < size`, and then, opened read-only, SEEK_HOLE finds one;
-  never on ZFS, where `fallocate` allocates nothing, nor where nothing is
-  to be allocated, as above: btrfs but for a NOCOW file, bcachefs): that
-  fills the holes
-  of a swap file left by an interrupted restore.  Only then is the file
+  (marked, or `--sparse`) and it has holes by S3 (decided as a backup
+  decides them, the file opened read-only: its blocks, SEEK_HOLE and,
+  where the blocks cover the size, FIEMAP, so a hole the extent tree's
+  blocks hide is filled too, since 0.20.0+backotter.3; never on ZFS,
+  where `fallocate` allocates nothing, nor where nothing is to be
+  allocated, as above: btrfs but for a NOCOW file, bcachefs): that fills
+  the holes of a swap file left by an interrupted restore.  Only then is the file
   opened for writing, so an unchanged file gets no close-write event
   (Syncthing, indexers, antivirus) and a running program's file no
   `ETXTBSY`.  A file that got blocks so is reported as updated, not
