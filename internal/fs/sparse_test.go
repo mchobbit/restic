@@ -76,7 +76,7 @@ func TestHasHoles(t *testing.T) {
 				if withFiemap {
 					gap = p.gap(true, nil)
 				}
-				rtest.Equals(t, test.want, hasHoles(test.size, test.blocks, firstHole, gap))
+				rtest.Equals(t, test.want, hasHoles(test.size, test.blocks, false, firstHole, gap))
 				rtest.Equals(t, test.wantSeek, p.seeks == 1)
 				rtest.Equals(t, 0, p.fiemaps)
 			})
@@ -120,7 +120,7 @@ func TestHasHolesHidden(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var p probes
-			got := hasHoles(size, test.blocks, p.hole(test.hole, test.holeErr), p.gap(test.gap, test.gapErr))
+			got := hasHoles(size, test.blocks, false, p.hole(test.hole, test.holeErr), p.gap(test.gap, test.gapErr))
 			rtest.Equals(t, test.want, got)
 			rtest.Equals(t, 1, p.seeks)
 			rtest.Equals(t, test.wantFiemaps, p.fiemaps)
@@ -129,11 +129,44 @@ func TestHasHolesHidden(t *testing.T) {
 
 	// No SEEK_HOLE, or no FIEMAP: no holes, and nothing asked.
 	var p probes
-	rtest.Assert(t, !hasHoles(size, blocks, nil, p.gap(true, nil)), "no SEEK_HOLE: holes")
-	rtest.Assert(t, !hasHoles(size, blocks, p.hole(0, nil), nil), "no FIEMAP: holes")
+	rtest.Assert(t, !hasHoles(size, blocks, false, nil, p.gap(true, nil)), "no SEEK_HOLE: holes")
+	rtest.Assert(t, !hasHoles(size, blocks, false, p.hole(0, nil), nil), "no FIEMAP: holes")
 	rtest.Equals(t, probes{}, p)
 
 	// An empty file asks nothing.
-	rtest.Assert(t, !hasHoles(0, 8, p.hole(0, nil), p.gap(true, nil)), "empty file: holes")
+	rtest.Assert(t, !hasHoles(0, 8, false, p.hole(0, nil), p.gap(true, nil)), "empty file: holes")
 	rtest.Equals(t, probes{}, p)
+}
+
+// S3's rule 3 on a file system without FIEMAP (noFiemapFS: ZFS, tmpfs, NFS,
+// FUSE, ceph, JFS, nilfs2): no holes, and neither SEEK_HOLE nor FIEMAP is
+// asked.  Fewer blocks than the size (rule 2) still ask SEEK_HOLE alone.
+func TestHasHolesNoFiemap(t *testing.T) {
+	const size = 1 << 20
+	hole := func() (int64, error) {
+		t.Fatal("SEEK_HOLE asked on a file system without FIEMAP")
+		return 0, nil
+	}
+	gap := func() (bool, error) {
+		t.Fatal("FIEMAP asked on a file system without FIEMAP")
+		return false, nil
+	}
+	for _, blocks := range []int64{size / 512, size/512 + 8, 2 * size / 512} {
+		rtest.Assert(t, !hasHoles(size, blocks, true, hole, gap), "%d blocks: holes", blocks)
+	}
+
+	for _, test := range []struct {
+		name string
+		off  int64
+		err  error
+		want bool
+	}{
+		{"hole", 4096, nil, true},
+		{"no hole", size, nil, false},
+		{"SEEK_HOLE EOPNOTSUPP", 0, syscall.EOPNOTSUPP, true},
+	} {
+		var p probes
+		rtest.Equals(t, test.want, hasHoles(size, 8, true, p.hole(test.off, test.err), p.gap(true, nil)))
+		rtest.Equals(t, probes{seeks: 1}, p)
+	}
 }

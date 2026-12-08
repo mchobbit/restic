@@ -83,7 +83,8 @@ func nodeFillFileFlags(node *data.Node, path string, fi *ExtendedFileInfo) error
 			}
 			return gap, err
 		}
-		if hasHoles(fi.Size, fi.Blocks, hole, gap) {
+		// noFiemap: fsTypes' cache, which nodeFillZFSDosFlags filled.
+		if hasHoles(fi.Size, fi.Blocks, noFiemap(fd, fi.DeviceID), hole, gap) {
 			node.SetSparse()
 		}
 	}

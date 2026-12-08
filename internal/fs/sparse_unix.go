@@ -27,7 +27,7 @@ func nodeFillSparse(node *data.Node, path string, fi *ExtendedFileInfo) {
 	// No FIEMAP here: a file whose blocks cover its size has no holes (S3),
 	// and isn't opened (UFS's indirect blocks may hide holes, as ext4's
 	// extent tree does on Linux; left as it is).
-	if hasHoles(fi.Size, fi.Blocks, firstHole, nil) {
+	if hasHoles(fi.Size, fi.Blocks, false, firstHole, nil) {
 		node.SetSparse()
 	}
 }

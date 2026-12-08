@@ -35,6 +35,41 @@ func TestGenericSeekHole(t *testing.T) {
 	}
 }
 
+// The file systems without FIEMAP (noFiemapFS), whose files with blocks
+// enough for their size aren't probed (S3).
+func TestNoFiemap(t *testing.T) {
+	path := filepath.Join(rtest.TempDir(t), "file")
+	rtest.OK(t, os.WriteFile(path, []byte("x"), 0o600))
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	rtest.OK(t, err)
+	defer func() { _ = unix.Close(fd) }()
+
+	// Devices no file is on, with the f_type cached as if fstatfs gave it.
+	for i, test := range []struct {
+		magic uint32
+		want  bool
+	}{
+		{0x2fc12fc1, true}, // ZFS
+		{unix.TMPFS_MAGIC, true},
+		{unix.NFS_SUPER_MAGIC, true},
+		{unix.FUSE_SUPER_MAGIC, true},
+		{unix.CEPH_SUPER_MAGIC, true},
+		{jfsSuperMagic, true},
+		{nilfsSuperMagic, true},
+		{unix.EXT4_SUPER_MAGIC, false},
+		{unix.XFS_SUPER_MAGIC, false},
+		{unix.BTRFS_SUPER_MAGIC, false},
+		{bcachefsSuperMagic, false},
+		{unix.F2FS_SUPER_MAGIC, false},
+	} {
+		dev := uint64(1)<<62 | uint64(i)
+		fsTypes.Store(dev, test.magic)
+		defer fsTypes.Delete(dev)
+		rtest.Equals(t, test.want, noFiemap(fd, dev))
+	}
+	rtest.Equals(t, 7, len(noFiemapFS))
+}
+
 // BKO_TEST_GENERIC_SEEK_HOLE_DIR names a directory on JFS or nilfs2: a file
 // with holes there is marked sparse though SEEK_HOLE finds none.
 func TestNodeFillSparseGenericSeekHole(t *testing.T) {

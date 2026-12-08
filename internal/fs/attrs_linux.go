@@ -64,17 +64,24 @@ var fsTypes sync.Map
 // isOn tells whether the file open as fd, on device dev, is on the file
 // system whose statfs(2) f_type is magic.
 func isOn(fd int, dev uint64, magic uint32) bool {
+	typ, ok := fsType(fd, dev)
+	return ok && typ == magic
+}
+
+// fsType returns the statfs(2) f_type of the file system that the file open
+// as fd, on device dev, is on (fsTypes), and false if fstatfs(2) fails.
+func fsType(fd int, dev uint64) (uint32, bool) {
 	if typ, ok := fsTypes.Load(dev); ok {
-		return typ.(uint32) == magic
+		return typ.(uint32), true
 	}
 	var st unix.Statfs_t
 	if err := unix.Fstatfs(fd, &st); err != nil {
 		debug.Log("fstatfs on device %#x: %v", dev, err)
-		return false
+		return 0, false
 	}
 	typ := uint32(st.Type)
 	fsTypes.Store(dev, typ)
-	return typ == magic
+	return typ, true
 }
 
 // isBcachefsFd tells whether the file open as fd is on bcachefs, without

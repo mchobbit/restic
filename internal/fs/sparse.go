@@ -26,13 +26,15 @@ package fs
 // file never pays for FIEMAP.  A hole before the size is then believed only
 // if FIEMAP finds a gap: a preallocated file (a swap file) has unwritten
 // extents, which SEEK_HOLE may report as holes but FIEMAP counts as
-// allocated.  A FIEMAP error means no holes.
-func hasHoles(size, blocks int64, firstHole func() (int64, error), fiemapGap func() (bool, error)) bool {
+// allocated.  A FIEMAP error means no holes.  On a file system without
+// FIEMAP (fsWithoutFiemap: Linux's noFiemapFS, ZFS, tmpfs, NFS, ...) the
+// answer could only be "no holes", so neither is asked.
+func hasHoles(size, blocks int64, fsWithoutFiemap bool, firstHole func() (int64, error), fiemapGap func() (bool, error)) bool {
 	if size <= 0 {
 		return false
 	}
 	if blocks*512 >= size {
-		if firstHole == nil || fiemapGap == nil {
+		if fsWithoutFiemap || firstHole == nil || fiemapGap == nil {
 			return false
 		}
 		if hole, err := firstHole(); err != nil || hole >= size {

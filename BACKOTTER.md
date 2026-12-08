@@ -831,7 +831,15 @@ own addition, made after that plan with the sparse-file work (batch 3).
      and nilfs2 aren't probed, below), or any FIEMAP error means not
      sparse.  So a preallocated file or a swap file (unwritten extents,
      which SEEK_HOLE may report as holes, but no gap) isn't sparse, and a
-     dense file never pays for FIEMAP.  Since 0.20.0+backotter.3 (rustic-bko:
+     dense file never pays for FIEMAP.  On a file system without FIEMAP,
+     where the answer could only be not sparse, the file isn't probed at
+     all (no SEEK_HOLE, no FIEMAP): `statfs` `f_type` ZFS `0x2fc12fc1`,
+     tmpfs `0x01021994`, NFS `0x6969`, FUSE `0x65735546`, ceph `0x00c36400`,
+     JFS `0x3153464a` and nilfs2 `0x3434` (restic's `noFiemapFS`,
+     rustic_core's twin list in `sparse.rs`; `f_type` cached per device),
+     since 0.20.0+backotter.4: SEEK_HOLE on a ZFS file with dirty data waits
+     for a txg sync (`zfs_dmu_offset_next_sync=1`), and NFS and FUSE pay a
+     round trip per dense file.  Since 0.20.0+backotter.3 (rustic-bko:
      rustic_core's same rule); before, `blocks*512 >= size` meant not sparse
      everywhere.  Out of scope: UFS's indirect blocks hiding holes on the
      BSDs, illumos and macOS (not sparse there, as before);
@@ -928,7 +936,8 @@ own addition, made after that plan with the sparse-file work (batch 3).
   (marked, or `--sparse`) and it has holes by S3 (decided as a backup
   decides them, the file opened read-only: its blocks, SEEK_HOLE and,
   where the blocks cover the size, FIEMAP, so a hole the extent tree's
-  blocks hide is filled too, since 0.20.0+backotter.3; never on ZFS,
+  blocks hide is filled too, since 0.20.0+backotter.3, though not on a
+  file system without FIEMAP, unprobed as above; never on ZFS,
   where `fallocate` allocates nothing, nor where nothing is to be
   allocated, as above: btrfs but for a NOCOW file, bcachefs): that fills
   the holes of a swap file left by an interrupted restore.  Only then is the file

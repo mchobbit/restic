@@ -21,7 +21,8 @@ import (
 // file, bcachefs), so that such a file isn't opened for writing for nothing,
 // nor counted by --dry-run.  It returns the lstat for FillHoles to check the
 // file against.  The file is only opened read-only here, which gives no
-// close-write event and no ETXTBSY.
+// close-write event and no ETXTBSY.  Blocks enough for the size on a file
+// system without FIEMAP (noFiemapFS) mean no holes, unprobed.
 func fileHoles(path string, size int64) (unix.Stat_t, bool) {
 	var st unix.Stat_t
 	if err := unix.Lstat(path, &st); err != nil {
@@ -45,7 +46,7 @@ func fileHoles(path string, size int64) (unix.Stat_t, bool) {
 	if isOn(fd, dev, zfsSuperMagic) || !fsalloc.Allocates(fd) {
 		return st, false
 	}
-	return st, hasHoles(size, fst.Blocks, func() (int64, error) {
+	return st, hasHoles(size, fst.Blocks, noFiemap(fd, dev), func() (int64, error) {
 		if genericSeekHole(fd, dev) {
 			return 0, unix.EOPNOTSUPP // the blocks decide (S3)
 		}
