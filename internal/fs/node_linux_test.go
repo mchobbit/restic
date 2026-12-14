@@ -1,10 +1,13 @@
 package fs
 
 import (
+	"encoding/binary"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -97,4 +100,60 @@ func TestXattrKept(t *testing.T) {
 	} {
 		rtest.Equals(t, kept, xattrKept(name))
 	}
+}
+
+// TestNodeRestoreMetadataACLUnsupported restores a 0600 file with a named
+// user's ACL entry (the mode shows the ACL's mask in its group bits: 0660)
+// onto a file system that refuses POSIX ACLs (ramfs, ZFS with acltype=off,
+// noacl mounts: EOPNOTSUPP).  The owning group, which had no access, must
+// get none.
+func TestNodeRestoreMetadataACLUnsupported(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	rtest.OK(t, os.WriteFile(src, nil, 0o600))
+	rtest.OK(t, os.WriteFile(dst, nil, 0o600))
+
+	// u::rw-, u:UID:rw-, g::---, m::rw-, o::--- as posix_acl_xattr.
+	acl := binary.LittleEndian.AppendUint32(nil, 2) // the version
+	for _, e := range []struct {
+		tag, perm uint16
+		id        uint32
+	}{
+		{0x01, 6, math.MaxUint32},      // ACL_USER_OBJ
+		{0x02, 6, uint32(os.Getuid())}, // ACL_USER
+		{0x04, 0, math.MaxUint32},      // ACL_GROUP_OBJ
+		{0x10, 6, math.MaxUint32},      // ACL_MASK
+		{0x20, 0, math.MaxUint32},      // ACL_OTHER
+	} {
+		acl = binary.LittleEndian.AppendUint16(acl, e.tag)
+		acl = binary.LittleEndian.AppendUint16(acl, e.perm)
+		acl = binary.LittleEndian.AppendUint32(acl, e.id)
+	}
+	if err := setxattr(src, "system.posix_acl_access", acl); err != nil {
+		t.Skipf("no POSIX ACLs here: %v", err)
+	}
+	meta, err := NewLocal().OpenFile(src, O_NOFOLLOW, true)
+	rtest.OK(t, err)
+	node, err := meta.ToNode(false, t.Logf)
+	rtest.OK(t, err)
+	rtest.OK(t, meta.Close())
+	rtest.Equals(t, os.FileMode(0o660), node.Mode.Perm())
+
+	// The target has no POSIX ACLs.
+	defer func(orig func(path, name string, data []byte) error) { setxattrFunc = orig }(setxattrFunc)
+	setxattrFunc = func(path, name string, value []byte) error {
+		if strings.HasPrefix(name, "system.posix_acl_") {
+			return &os.PathError{Op: "setxattr " + name, Path: path, Err: syscall.EOPNOTSUPP}
+		}
+		return setxattr(path, name, value)
+	}
+	err = NodeRestoreMetadata(node, dst, func(msg string) { t.Log(msg) },
+		func(string) bool { return true }, false)
+	rest, warnings := SplitWarnings(err)
+	rtest.OK(t, rest)
+
+	fi, err := os.Stat(dst)
+	rtest.OK(t, err)
+	rtest.Assert(t, fi.Mode().Perm()&0o070 == 0,
+		"owning group (group::--- in the source) got access: mode %#o, warnings %v", fi.Mode().Perm(), warnings)
 }

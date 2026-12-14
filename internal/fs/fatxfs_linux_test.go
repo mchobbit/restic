@@ -330,3 +330,53 @@ func TestClearDirXFSOptions(t *testing.T) {
 	_, ok = ClearDirXFSOptions(t.TempDir())
 	rtest.Assert(t, !ok, "options cleared off a directory not on XFS")
 }
+
+// With root, on a loop exFAT, whose driver takes FAT's attribute ioctls: a
+// backup keeps a file's and a directory's hidden and system attributes, and
+// a restore puts them back, as on vfat.
+func TestFATAttributesOnExfat(t *testing.T) {
+	mnt := mountLoop(t, 64<<20, "mkfs.exfat")
+	ioctl := func(path string, req uint, a *uint32) {
+		fd, err := unix.Open(path, unix.O_RDONLY, 0)
+		rtest.OK(t, err)
+		defer func() { _ = unix.Close(fd) }()
+		rtest.OK(t, ioctlUint32(fd, req, a))
+	}
+	getAttrs := func(path string) (a uint32) {
+		ioctl(path, fatIOCGetAttributes, &a)
+		return a
+	}
+	for _, c := range []struct {
+		name  string
+		typ   data.NodeType
+		attrs uint32
+		kept  uint32
+	}{
+		{"file", data.NodeTypeFile, fatArchive | fatSystem | fatHidden, fatArchive | fatSystem | fatHidden},
+		{"dir", data.NodeTypeDir, fatHidden, fatHidden},
+	} {
+		src, dst := filepath.Join(mnt, c.name), filepath.Join(mnt, "restored-"+c.name)
+		for _, path := range []string{src, dst} {
+			if c.typ == data.NodeTypeDir {
+				rtest.OK(t, os.Mkdir(path, 0o755))
+			} else {
+				rtest.OK(t, os.WriteFile(path, []byte(c.name), 0o644))
+			}
+		}
+		set := c.attrs
+		ioctl(src, fatIOCSetAttributes, &set)
+		rtest.Assert(t, getAttrs(src)&c.kept == c.kept, "%v: exFAT didn't take %#x: %#x", c.name, c.attrs, getAttrs(src))
+
+		attrs, ok, err := fillNode(t, src, c.typ).FATAttributes()
+		rtest.OK(t, err)
+		if !ok || attrs != c.kept {
+			t.Errorf("%v: backup keeps no FAT attributes (got %#x %v, the file has %#x)", c.name, attrs, ok, getAttrs(src))
+		}
+		if err := RestoreFATAttributes(dst, c.typ, c.kept); err != nil {
+			t.Errorf("%v: %#x not restored onto exFAT: %v", c.name, c.kept, err)
+		}
+		if got, want := getAttrs(dst), getAttrs(src); got != want {
+			t.Errorf("%v: restored attributes %#x, want %#x", c.name, got, want)
+		}
+	}
+}
