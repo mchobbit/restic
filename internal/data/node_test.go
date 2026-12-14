@@ -93,3 +93,22 @@ func TestSymlinkSerializationFormat(t *testing.T) {
 		test.Assert(t, n2.LinkTargetRaw == nil, "quoted link target is just a helper field and must be unset after decoding")
 	}
 }
+
+// A local time zone's offset can have seconds (local mean time: Europe/Paris
+// before 1911, +00:09:21; Africa/Monrovia before 1972), which RFC 3339 has no
+// room for: the node's times must still be the same instants when read back.
+func TestNodeTimesAtOffsetsWithSeconds(t *testing.T) {
+	lmt := time.FixedZone("LMT", 9*60+21)
+	mtime := time.Date(1906, 8, 16, 20, 45, 21, 876543211, lmt)
+	n := Node{Name: "f", Type: NodeTypeFile, ModTime: mtime, AccessTime: mtime, ChangeTime: mtime}
+	ser, err := json.Marshal(n)
+	test.OK(t, err)
+	var back Node
+	test.OK(t, json.Unmarshal(ser, &back))
+
+	for name, got := range map[string]time.Time{"mtime": back.ModTime, "atime": back.AccessTime, "ctime": back.ChangeTime} {
+		if !got.Equal(mtime) {
+			t.Errorf("%v %v read back as %v, %v later, from %s", name, mtime.UTC(), got.UTC(), got.Sub(mtime), ser)
+		}
+	}
+}

@@ -46,3 +46,27 @@ func TestXattrMetaJSON(t *testing.T) {
 	rtest.OK(t, json.Unmarshal([]byte(`{"uid":1,"gid":2,"mode":420,"mtime":"2001-09-09T03:46:40.5+02:00","atime":"2001-09-09T01:46:40Z"}`), &meta))
 	rtest.Assert(t, meta.MTime.Equal(time.Unix(1000000000, 500000000)), "mtime %v", meta.MTime)
 }
+
+// rustic-bko keeps the SIDs of an attribute file's ephemeral owner and group
+// in illumos.xattr_meta, after its uid and gid: the numbers mean nothing
+// after a reboot.  restic must keep them too: what it reads of such an
+// attribute is what its restore has to go by.
+func TestXattrMetaKeepsSIDs(t *testing.T) {
+	// As rustic writes it.
+	const rustic = `{"note":{"uid":2147483650,"gid":2147483651,` +
+		`"owner_sid":"S-1-5-21-1111-2222-3333-1001","group_sid":"S-1-5-21-1111-2222-3333-513",` +
+		`"mode":384,"mtime":"2001-09-09T01:46:40Z","atime":"2001-09-09T01:46:40Z"}}`
+	var metas map[string]xattrMeta
+	rtest.OK(t, json.Unmarshal([]byte(rustic), &metas))
+	buf, err := json.Marshal(metas)
+	rtest.OK(t, err)
+
+	var want, got map[string]map[string]any
+	rtest.OK(t, json.Unmarshal([]byte(rustic), &want))
+	rtest.OK(t, json.Unmarshal(buf, &got))
+	for _, key := range []string{"owner_sid", "group_sid"} {
+		if got["note"][key] != want["note"][key] {
+			t.Errorf("%v %v lost: restic reads %s", key, want["note"][key], buf)
+		}
+	}
+}
