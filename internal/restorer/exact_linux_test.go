@@ -234,3 +234,50 @@ func TestRestoreNoCOWOverDataNotSilent(t *testing.T) {
 		})
 	}
 }
+
+// In a snapshot from BackOtter a node without inode flags had none (S7): an
+// --exact restore clears those the target has, here nodump on a file and
+// noatime on a directory, which their owner may set.
+func TestRestoreExactClearsInodeFlags(t *testing.T) {
+	const fsNodumpFl, fsNoatimeFl = 0x40, 0x80
+	tmp := rtest.TempDir(t)
+	src := filepath.Join(tmp, "src")
+	rtest.OK(t, os.MkdirAll(filepath.Join(src, "d"), 0o755))
+	rtest.OK(t, os.WriteFile(filepath.Join(src, "f"), []byte("f"), 0o644))
+	repo := repository.TestRepository(t)
+	sn, node := exactBackup(t, repo, src)
+	sn.ProgramVersion = "restic 0.20.0" + data.BackOtterBuild + ".4"
+
+	dst := filepath.Join(tmp, "dst")
+	restore := func() {
+		res := NewRestorer(repo, sn, Options{Exact: true})
+		res.TargetNode = node
+		exactRestoreWith(t, res, dst)
+	}
+	restore()
+
+	set := map[string]uint32{"f": fsNodumpFl, "d": fsNoatimeFl}
+	for name, flag := range set {
+		f, err := os.Open(filepath.Join(dst, name))
+		rtest.OK(t, err)
+		flags, err := unix.IoctlGetUint32(int(f.Fd()), unix.FS_IOC_GETFLAGS)
+		if err == nil {
+			err = unix.IoctlSetPointerInt(int(f.Fd()), unix.FS_IOC_SETFLAGS, int(flags|flag))
+		}
+		rtest.OK(t, f.Close())
+		if err != nil {
+			t.Skipf("can't set inode flags here: %v", err)
+		}
+		flags, ok := inodeFlags(filepath.Join(dst, name))
+		rtest.Assert(t, ok && flags&flag != 0, "%v: flag %#x not set: %#x", name, flag, flags)
+	}
+
+	restore()
+	for name, flag := range set {
+		flags, ok := inodeFlags(filepath.Join(dst, name))
+		rtest.Assert(t, ok, "%v: no inode flags", name)
+		if flags&flag != 0 {
+			t.Errorf("%v keeps flag %#x, which its node hasn't got: flags %#x", name, flag, flags)
+		}
+	}
+}

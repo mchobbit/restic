@@ -487,3 +487,47 @@ func TestRestoreDeleteHoldsOneReplacedName(t *testing.T) {
 	rtest.OK(t, err)
 	rtest.Equals(t, "outside", string(got))
 }
+
+// --exact replaces a directory in the way of a symbolic link, a FIFO or a
+// later name of a hard-linked file, with what is in it (a usr-merged lib64
+// over a base that has the directory).
+func TestRestoreExactDirectoryInTheWay(t *testing.T) {
+	tmp := rtest.TempDir(t)
+	src := filepath.Join(tmp, "src")
+	rtest.OK(t, os.Mkdir(src, 0o755))
+	rtest.OK(t, os.Symlink("usr/lib64", filepath.Join(src, "lib64")))
+	rtest.OK(t, unix.Mkfifo(filepath.Join(src, "pipe"), 0o600))
+	rtest.OK(t, os.WriteFile(filepath.Join(src, "h1"), []byte("linked"), 0o644))
+	rtest.OK(t, os.Link(filepath.Join(src, "h1"), filepath.Join(src, "h2")))
+	repo := repository.TestRepository(t)
+	sn, node := exactBackup(t, repo, src)
+
+	dst := filepath.Join(tmp, "dst")
+	for _, name := range []string{"lib64", "pipe", "h2"} {
+		rtest.OK(t, os.MkdirAll(filepath.Join(dst, name), 0o755))
+		rtest.OK(t, os.WriteFile(filepath.Join(dst, name, "stale"), []byte("stale"), 0o644))
+	}
+
+	res := NewRestorer(repo, sn, Options{Exact: true})
+	res.TargetNode = node
+	var errs []string
+	res.Error = func(location string, err error) error {
+		errs = append(errs, location+": "+err.Error())
+		return nil
+	}
+	_, err := res.RestoreTo(context.TODO(), dst)
+	rtest.OK(t, err)
+	if len(errs) != 0 {
+		t.Errorf("restore errors: %q", errs)
+	}
+
+	if link, err := os.Readlink(filepath.Join(dst, "lib64")); err != nil || link != "usr/lib64" {
+		t.Errorf("lib64 is not the symbolic link: %q, %v", link, err)
+	}
+	if fi, err := os.Lstat(filepath.Join(dst, "pipe")); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Errorf("pipe is not a FIFO: %v", err)
+	}
+	if !sameFile(filepath.Join(dst, "h1"), filepath.Join(dst, "h2")) {
+		t.Errorf("h2 is not a link of h1")
+	}
+}

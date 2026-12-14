@@ -1004,3 +1004,46 @@ func TestRestorerTargetNodeMountedBelow(t *testing.T) {
 		})
 	}
 }
+
+// With root, on a loop btrfs: a file that had no-copy-on-write (C, which
+// btrfs takes only while a file is empty, without an error otherwise) comes
+// back with it over a file that has data and no C, and where a symbolic link
+// is in the way.
+func TestRestorerNoCOWOverExisting(t *testing.T) {
+	const fsNocowFl = 0x00800000
+	mnt := mountLoopFS(t, 256<<20, "mkfs.btrfs", "-q")
+	nocow := &FileAttributes{}
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{
+		Nodes: map[string]Node{"swap": File{Data: strings.Repeat("s", 1<<16), attributes: nocow}},
+	}, attributesFor(map[*FileAttributes]map[data.GenericAttributeType]json.RawMessage{
+		nocow: {data.TypeLinuxInodeFlags: json.RawMessage(`8388608`)}, // FS_NOCOW_FL
+	}))
+
+	for _, test := range []struct {
+		name  string
+		setup func(path string) error
+	}{
+		{"nothing there", func(string) error { return nil }}, // the control
+		{"file with data", func(path string) error {
+			return os.WriteFile(path, []byte(strings.Repeat("o", 1<<16)), 0o600)
+		}},
+		{"symbolic link", func(path string) error { return os.Symlink("nowhere", path) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dst := filepath.Join(mnt, strings.ReplaceAll(test.name, " ", "-"))
+			rtest.OK(t, os.Mkdir(dst, 0o755))
+			path := filepath.Join(dst, "swap")
+			rtest.OK(t, test.setup(path))
+
+			res := NewRestorer(repo, sn, Options{})
+			var warnings []string
+			res.Warn = func(msg string) { warnings = append(warnings, msg) }
+			_, err := res.RestoreTo(context.TODO(), dst)
+			rtest.OK(t, err)
+
+			flags, ok := inodeFlags(path)
+			rtest.Assert(t, ok && flags&fsNocowFl != 0, "no-copy-on-write (C) lost: flags %#x, warnings %q", flags, warnings)
+		})
+	}
+}

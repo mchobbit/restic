@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/restic/restic/internal/data"
 	"github.com/restic/restic/internal/repository"
 	rtest "github.com/restic/restic/internal/test"
 )
@@ -254,6 +255,64 @@ func TestRestorerOverwriteChangedHardlinks(t *testing.T) {
 				}
 				rtest.Equals(t, ino, uint64(st.Ino), what+": not linked to a")
 			}
+		}
+	}
+}
+
+// The target of "ID:subfolder" gets an empty subfolder's metadata as it gets
+// any other's (a new target; any one with --target-metadata or --exact), and
+// --exact removes what an empty subfolder hasn't got.
+func TestRestoreEmptySubfolderTarget(t *testing.T) {
+	repo := repository.TestRepository(t)
+	mtime := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	for _, sub := range []struct {
+		name  string
+		nodes map[string]Node
+	}{
+		{"with a file", map[string]Node{"f": File{Data: "f"}}}, // the control
+		{"empty", map[string]Node{}},
+	} {
+		sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: sub.nodes}, noopGetGenericAttributes)
+		node := &data.Node{
+			Name: "tmp", Type: data.NodeTypeDir, Mode: os.ModeDir | os.ModeSticky | 0o777,
+			ModTime: mtime, UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), Subtree: sn.Tree,
+		}
+		for _, test := range []struct {
+			name   string
+			opts   Options
+			exists bool
+		}{
+			{"new target", Options{}, false},
+			{"target-metadata", Options{TargetMetadata: true}, true},
+			{"exact", Options{Exact: true}, true},
+		} {
+			t.Run(sub.name+"/"+test.name, func(t *testing.T) {
+				dst := filepath.Join(rtest.TempDir(t), "dst")
+				stale := filepath.Join(dst, "stale")
+				if test.exists {
+					rtest.OK(t, os.Mkdir(dst, 0o755))
+				}
+				if test.opts.Exact {
+					rtest.OK(t, os.WriteFile(stale, []byte("stale"), 0o644))
+				}
+
+				res := NewRestorer(repo, sn, test.opts)
+				res.TargetNode = node
+				_, err := res.RestoreTo(context.TODO(), dst)
+				rtest.OK(t, err)
+
+				fi, err := os.Lstat(dst)
+				rtest.OK(t, err)
+				if fi.Mode() != node.Mode {
+					t.Errorf("the target's mode is %v, want %v", fi.Mode(), node.Mode)
+				}
+				if !fi.ModTime().Equal(mtime) {
+					t.Errorf("the target's mtime is %v, want %v", fi.ModTime().UTC(), mtime)
+				}
+				if _, err := os.Lstat(stale); test.opts.Exact && !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("--exact left a file the snapshot hasn't got: %v", err)
+				}
+			})
 		}
 	}
 }
