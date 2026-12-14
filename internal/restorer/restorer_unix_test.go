@@ -316,3 +316,55 @@ func TestRestoreEmptySubfolderTarget(t *testing.T) {
 		}
 	}
 }
+
+// Audit lead-4 (BackOtter restore audit, 2026-12-15): a symlink where the
+// snapshot has a directory, in a directory the restore cannot write to, can't
+// be removed.  The entries directly in it are refused, but ensureDir looks
+// only at a path's last component: what is one directory further down is
+// written through the link, outside the destination.
+func TestRestoreNotThroughAnUnremovableSymlink(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can remove the symlink")
+	}
+	repo := repository.TestRepository(t)
+	mode := os.FileMode(0o755) | os.ModeDir
+	sn, _ := saveSnapshot(t, repo, Snapshot{
+		Nodes: map[string]Node{
+			"ro": Dir{Mode: mode, Nodes: map[string]Node{
+				"dir": Dir{Mode: mode, Nodes: map[string]Node{
+					"file": File{Data: "new\n"},
+					"sub": Dir{Mode: mode, Nodes: map[string]Node{
+						"file": File{Data: "new\n"},
+					}},
+				}},
+			}},
+		},
+	}, noopGetGenericAttributes)
+
+	base := rtest.TempDir(t)
+	dst := filepath.Join(base, "dst")
+	outside := filepath.Join(base, "outside")
+	rtest.OK(t, os.MkdirAll(filepath.Join(outside, "sub"), 0o755))
+	rtest.OK(t, os.WriteFile(filepath.Join(outside, "file"), []byte("outside\n"), 0o644))
+	rtest.OK(t, os.WriteFile(filepath.Join(outside, "sub", "file"), []byte("outside\n"), 0o644))
+	ro := filepath.Join(dst, "ro")
+	rtest.OK(t, os.MkdirAll(ro, 0o755))
+	rtest.OK(t, os.Symlink(outside, filepath.Join(ro, "dir")))
+	rtest.OK(t, os.Chmod(ro, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
+
+	res := NewRestorer(repo, sn, Options{})
+	res.Error = func(location string, err error) error {
+		t.Logf("%v: %v", location, err)
+		return nil
+	}
+	_, err := res.RestoreTo(context.TODO(), dst)
+	rtest.OK(t, err)
+
+	for _, name := range []string{"file", filepath.Join("sub", "file")} {
+		data, err := os.ReadFile(filepath.Join(outside, name))
+		rtest.OK(t, err)
+		rtest.Assert(t, string(data) == "outside\n",
+			"%v, outside the destination, was written through the symlink: %q", name, data)
+	}
+}
