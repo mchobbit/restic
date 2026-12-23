@@ -20,7 +20,8 @@ vX.Y.Z+backotter.N`; `rewrite`, `repair snapshots`, `copy` and `tag` keep
 the original's, and `recover`, whose snapshot holds trees of any origin,
 writes none, as stock restic does, so its snapshot is not one) comes from
 a build that records every attribute it can, so there a node without one
-had none (no file flags, project ID 0, no holes).  In any other snapshot
+had none (no file flags, project ID 0, no holes; older builds left illumos
+ACLs out, `illumos.acl`, below).  In any other snapshot
 (stock restic's, stock rustic's) a missing attribute is unknown, and the
 restore leaves what the target has, as stock restic does
 (`data.Snapshot.FromBackOtter`, which the restorer asks of the snapshot it
@@ -70,11 +71,14 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     every ACL that `ls(1)` shows no `+` for, though one can differ from the
     mode's: a log its group may append to but not write, a directory whose
     group may add files but delete none, `owner@` alone.  The restored file
-    got the mode's, without a warning.  Such a snapshot doesn't say which
-    files had one, so where a node has no ACL `restore --exact` leaves one
-    that the file has, as no difference.  An ACL that says the mode's
-    rights in other entries, as OpenSolaris gave every file, is kept too:
-    that costs a little space, never metadata.
+    got the mode's, without a warning.  A snapshot's program version tells:
+    restic's up to 0.20.0+backotter.4 and rustic's up to
+    0.12.0+backotter.10 left them out (`data.Snapshot.MayLackACLs`).  Such
+    a snapshot doesn't say which files had one, so where a node has no ACL
+    `restore --exact` leaves one that the file has, as no difference; from
+    a later one it takes it off, since the source had none.  An ACL that
+    says a mode's rights in other entries, as OpenSolaris gave every file,
+    is kept too: that costs a little space, never metadata.
   - `illumos.owner_sid`, `illumos.group_sid`: the SID a file's owner or
     group is, as a string (`"S-1-5-21-1111-2222-3333-1001"`), when its uid
     or gid is ephemeral.  See "SIDs on illumos" below.

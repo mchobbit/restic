@@ -99,9 +99,10 @@ func TestSameMetadataIgnoresWhatARestoreCantSet(t *testing.T) {
 // QA 33: an illumos ACL that an older BackOtter left out of a snapshot though
 // it isn't the mode's is no difference where the node has none, for a file or
 // an extended attribute: setting the metadata would take it off, and the file
-// may have had it at backup.  One every BackOtter kept still is, and so is any
-// where the node has another.
-func TestSameMetadataACLAnOlderBackupLeftOut(t *testing.T) {
+// may have had it at backup.  In a newer one's the file had none, and it is.
+// One every BackOtter kept is in either, and so is any where the node has
+// another.
+func TestSameAsNodeACLAnOlderBackupLeftOut(t *testing.T) {
 	// A file of mode 0640: its group may append, too; user 60001 read.
 	const (
 		appends = `[{"who":4294967295,"mask":1966495,"flags":4096},{"who":4294967295,"mask":1179789,"flags":8256},{"who":4294967295,"mask":1179784,"flags":16384}]`
@@ -123,15 +124,20 @@ func TestSameMetadataACLAnOlderBackupLeftOut(t *testing.T) {
 		n.GenericAttributes = map[data.GenericAttributeType]json.RawMessage{data.TypeIllumosXattrMeta: json.RawMessage(`{"note":{` + meta + `}}`)}
 		return n
 	}
-	for what, with := range map[string]func(string) *data.Node{"a file": file, "an attribute": attribute} {
-		same := func(now, want string) bool {
-			return sameMetadata(with(now), with(want), true, true, func(string) bool { return true })
+	for version, older := range map[string]bool{"restic 0.20.0+backotter.4": true, "restic 0.20.0+backotter.5": false} {
+		res := &Restorer{
+			sn:                &data.Snapshot{ProgramVersion: version},
+			XattrSelectFilter: func(string) bool { return true },
 		}
-		rtest.Assert(t, same(appends, ""), "%v: an ACL an older backup left out differs", what)
-		rtest.Assert(t, !same(named, ""), "%v: a named user's entry matches none", what)
-		rtest.Assert(t, !same("", appends), "%v: no ACL matches the node's", what)
-		rtest.Assert(t, !same(appends, named), "%v: another ACL matches", what)
-		rtest.Assert(t, same(appends, appends), "%v: the same ACL differs", what)
+		for what, with := range map[string]func(string) *data.Node{"a file": file, "an attribute": attribute} {
+			what = version + ", " + what
+			same := func(now, want string) bool { return res.sameAsNode(with(now), with(want), true) }
+			rtest.Assert(t, same(appends, "") == older, "%v: an ACL an older backup leaves out matches none: %v", what, !older)
+			rtest.Assert(t, !same(named, ""), "%v: a named user's entry matches none", what)
+			rtest.Assert(t, !same("", appends), "%v: no ACL matches the node's", what)
+			rtest.Assert(t, !same(appends, named), "%v: another ACL matches", what)
+			rtest.Assert(t, same(appends, appends), "%v: the same ACL differs", what)
+		}
 	}
 }
 

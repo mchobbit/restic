@@ -6,6 +6,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +49,38 @@ const BackOtterBuild = "+backotter"
 // one it came from.
 func (sn *Snapshot) FromBackOtter() bool {
 	return sn != nil && strings.Contains(sn.ProgramVersion, BackOtterBuild)
+}
+
+// lastLeavingACLsOut are the last versions of restic-bko and rustic-bko whose
+// backups left out illumos ACLs that aren't the mode's (QA 33), without a
+// warning.  rustic-bko has the same (LAST_LEAVING_ACLS_OUT in rustic_core).
+// Should a later version come out without that fix, it belongs here in its
+// place.
+var lastLeavingACLsOut = map[string][]int{
+	"restic": {0, 20, 0, 4},  // 0.20.0+backotter.4
+	"rustic": {0, 12, 0, 10}, // 0.12.0+backotter.10
+}
+
+// MayLackACLs tells whether a node of sn may lack an illumos ACL that its file
+// had and that BackOtter records now: in any snapshot but one whose program
+// version is later than its program's in lastLeavingACLsOut, by its numbers
+// (0, 12, 0 and 10 of "rustic v0.12.0+backotter.10").
+func (sn *Snapshot) MayLackACLs() bool {
+	if !sn.FromBackOtter() {
+		return true
+	}
+	program, version, _ := strings.Cut(sn.ProgramVersion, " ")
+	version = strings.Replace(strings.TrimPrefix(version, "v"), BackOtterBuild, "", 1)
+	var numbers []int
+	for _, s := range strings.Split(version, ".") {
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return true
+		}
+		numbers = append(numbers, n)
+	}
+	last, ok := lastLeavingACLsOut[program]
+	return !ok || slices.Compare(numbers, last) <= 0
 }
 
 type SnapshotSummary struct {

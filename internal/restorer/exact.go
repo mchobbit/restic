@@ -368,7 +368,24 @@ func (res *Restorer) metadataMatches(node *data.Node, target string) bool {
 		return false
 	}
 	now, ok := nodeNow(target)
-	return ok && sameMetadata(now, node, owner, res.sn.FromBackOtter(), res.XattrSelectFilter)
+	return ok && res.sameAsNode(now, node, owner)
+}
+
+// sameAsNode tells whether now, what nodeNow returned for a file, has node's
+// metadata (sameMetadata, with owner).  In a snapshot whose nodes may lack
+// illumos ACLs that their files had (an older BackOtter's), one that node
+// lacks and now has is no difference (fs.WithoutACLsLeftOut); it goes from now.
+func (res *Restorer) sameAsNode(now, node *data.Node, owner bool) bool {
+	if res.sn.MayLackACLs() {
+		for name, value := range now.GenericAttributes {
+			if value = fs.WithoutACLsLeftOut(name, value, node.GenericAttributes[name]); value == nil {
+				delete(now.GenericAttributes, name)
+			} else {
+				now.GenericAttributes[name] = value
+			}
+		}
+	}
+	return sameMetadata(now, node, owner, res.sn.FromBackOtter(), res.XattrSelectFilter)
 }
 
 // nodeNow returns what a backup with real access times would record for
@@ -457,8 +474,7 @@ func sameXattrs(a, b []data.ExtendedAttribute, selected func(string) bool) bool 
 // (fs.SameBirthTime: on FreeBSD and NetBSD a backup records one for every
 // file, which a node from elsewhere hasn't got), nor, unless the snapshot is
 // from BackOtter (fromBackOtter), one that node hasn't got: that is
-// unknown, and the restore leaves what the file has.  Nor an illumos ACL an
-// older BackOtter left out of a snapshot (fs.WithoutACLsLeftOut).
+// unknown, and the restore leaves what the file has.
 func sameGenericAttributes(now, node *data.Node, fromBackOtter bool) bool {
 	for name := range node.GenericAttributes {
 		if _, ok := now.GenericAttributes[name]; !ok && !skippedGenericAttribute(name) {
@@ -470,9 +486,6 @@ func sameGenericAttributes(now, node *data.Node, fromBackOtter bool) bool {
 			continue
 		}
 		vnode, ok := node.GenericAttributes[name]
-		if vnow = fs.WithoutACLsLeftOut(name, vnow, vnode); vnow == nil {
-			continue
-		}
 		if !ok {
 			if fromBackOtter {
 				return false
