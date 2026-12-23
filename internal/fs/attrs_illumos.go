@@ -194,11 +194,7 @@ func nodeFillACL(node *data.Node, path string, sids *sidNamer) error {
 		}
 		return err
 	}
-	if len(entries) == 0 || aceGivenByMode(entries, uint32(node.Mode.Perm()), node.Type == data.NodeTypeDir) {
-		return nil
-	}
-	sids.aces(entries)
-	return node.SetGenericAttribute(data.TypeIllumosACL, entries)
+	return nodeRecordACL(node, entries, sids.aces)
 }
 
 // sidNamer finds the SIDs of a node's ephemeral ids, keeping idmap's first

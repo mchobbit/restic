@@ -97,8 +97,8 @@ func splitSID(sid string) (string, uint32, error) {
 // ls(1) leaves the "+" off, but for its check of the owner's own rights:
 // whether an ACL has entries for owner@, group@ and everyone@ alone, and none
 // of a kind no mode gives.  It can still say more than the mode does (a group
-// allowed append_data and not write_data), so a backup doesn't go by it but by
-// aceGivenByMode.  An older BackOtter's did, and left such an ACL out
+// allowed append_data and not write_data), so a backup doesn't go by it alone
+// (aceLeftOut).  An older BackOtter's did, and left such an ACL out
 // (WithoutACLsLeftOut).
 func aceIsTrivial(acl []aceEntry) bool {
 	for _, e := range acl {
@@ -177,20 +177,89 @@ func aceTrivialACL(mode uint32, dir bool) []aceEntry {
 }
 
 // aceGivenByMode tells whether acl is the one the permission bits mode give a
-// file (a directory, if dir), aceTrivialACL's, entry for entry.  The mode
-// alone restores that one, so a backup leaves it out, and no other.  Whatever
-// ZFS's aclmode and aclinherit are, a new file has it, and one whose mode was
-// set, unless entries were added or its directory handed some down.  (An ACL
-// that says the mode's rights in other entries, as OpenSolaris gave every
-// file, counts as another here, and is kept: that costs a little space, never
-// metadata.)
+// file (a directory, if dir), aceTrivialACL's, entry for entry.  A file can
+// have a directory's too, as ZFS 2.2 on Linux gives it: delete_child says
+// nothing of a file.  (An ACL that says the mode's rights in other entries, as
+// OpenSolaris gave every file, counts as another here, and is kept: that costs
+// a little space, never metadata.)
 func aceGivenByMode(acl []aceEntry, mode uint32, dir bool) bool {
-	return slices.EqualFunc(acl, aceTrivialACL(mode, dir), func(a, b aceEntry) bool {
-		// owner@, group@ and everyone@ carry no id; don't let a file
-		// system's choice of filler for it matter.
-		a.Who = b.Who
-		return a == b
-	})
+	is := func(dir bool) bool {
+		return slices.EqualFunc(acl, aceTrivialACL(mode, dir), func(a, b aceEntry) bool {
+			// owner@, group@ and everyone@ carry no id; don't let a file
+			// system's choice of filler for it matter.
+			a.Who = b.Who
+			return a == b
+		})
+	}
+	return is(dir) || !dir && is(true)
+}
+
+// aceMode returns the permission bits that the trivial ACL acl (aceIsTrivial)
+// gives a file, as illumos' zfs_mode_compute() makes them: the first entry that
+// names a right decides it, for owner@ or group@, or for everyone@, who is all
+// three classes.
+func aceMode(acl []aceEntry) uint32 {
+	var mode, seen uint32
+	for _, e := range acl {
+		classes := uint32(0o010)
+		switch e.Flags & aceTypeFlags {
+		case aceOwner:
+			classes = 0o100
+		case aceEveryone:
+			classes = 0o111
+		}
+		for _, right := range []struct{ mask, bit uint32 }{{aceReadData, 4}, {aceWriteData, 2}, {aceExecute, 1}} {
+			if e.Mask&right.mask != 0 {
+				bits := classes * right.bit &^ seen
+				seen |= bits
+				if e.Type == aceAccessAllowed {
+					mode |= bits
+				}
+			}
+		}
+	}
+	return mode
+}
+
+// aceLeftOut tells whether a backup leaves out acl, that of a file (a
+// directory, if dir) with the permission bits mode, so that the restored file
+// gets the one its mode gives.
+//
+// On illumos that is the ACL it had: whatever ZFS's aclmode and aclinherit are,
+// a new file has it, and one whose mode was set, unless entries were added or
+// its directory handed some down.  Any other gives the file its mode there, so
+// the two always agree.
+//
+// Not so in a dataset received from Linux: with acltype=posix ZFS builds a new
+// file's ACL there from the mode asked for, and then takes the umask off the
+// mode alone, so that a file of mode 0644 has 0666's ACL.  A restore, which
+// sets the ACL after the mode, would open the file to everyone.  So a trivial
+// ACL of another mode is left out, too, as an older BackOtter's backup left out
+// every trivial one.
+func aceLeftOut(acl []aceEntry, mode uint32, dir bool) bool {
+	return aceGivenByMode(acl, mode, dir) || aceIsTrivial(acl) && aceMode(acl) != mode&0o777
+}
+
+// aceRecorded returns acl, that of a file (a directory, if dir) or an extended
+// attribute with the permission bits mode, as a backup records it: nil if it
+// leaves it out (aceLeftOut), else with the SIDs of its entries, which nameSIDs
+// finds.
+func aceRecorded(acl []aceEntry, mode uint32, dir bool, nameSIDs func([]aceEntry)) []aceEntry {
+	if aceLeftOut(acl, mode, dir) {
+		return nil
+	}
+	nameSIDs(acl)
+	return acl
+}
+
+// nodeRecordACL records acl, that of node's file, as its illumos.acl, unless a
+// backup leaves it out (aceRecorded).
+func nodeRecordACL(node *data.Node, acl []aceEntry, nameSIDs func([]aceEntry)) error {
+	acl = aceRecorded(acl, uint32(node.Mode.Perm()), node.Type == data.NodeTypeDir, nameSIDs)
+	if len(acl) == 0 {
+		return nil
+	}
+	return node.SetGenericAttribute(data.TypeIllumosACL, acl)
 }
 
 // WithoutACLsLeftOut returns now, the value of the generic attribute name a

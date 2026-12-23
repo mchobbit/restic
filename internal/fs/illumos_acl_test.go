@@ -4,9 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
 	"strconv"
 	"testing"
 
+	"github.com/restic/restic/internal/data"
 	rtest "github.com/restic/restic/internal/test"
 )
 
@@ -40,14 +44,17 @@ func TestACEIsTrivial(t *testing.T) {
 // The ACL of every mode, for a file and a directory: as illumos'
 // acl_trivial_create() builds them, and rustic_core's trivial() (its
 // trivial_of_modes has the same digest, of the same JSON, a line each).  A
-// backup leaves each out, the set-user-ID, set-group-ID and sticky bits said
-// or not.
+// backup leaves each out, though it be a directory's of a file or another
+// mode's, the set-user-ID, set-group-ID and sticky bits said or not.
 func TestACETrivialACL(t *testing.T) {
 	digest := sha256.New()
 	for mode := uint32(0); mode < 0o10000; mode++ {
 		for _, dir := range []bool{false, true} {
 			acl := aceTrivialACL(mode, dir)
 			rtest.Assert(t, aceGivenByMode(acl, mode, dir), "%o, directory %v: not the mode's", mode, dir)
+			rtest.Assert(t, aceGivenByMode(acl, mode, false), "%o, directory %v: not the mode's, of a file", mode, dir)
+			rtest.Equals(t, mode&0o777, aceMode(acl))
+			rtest.Assert(t, aceLeftOut(acl, mode^0o022, dir), "%o, directory %v: another mode's kept", mode, dir)
 			rtest.Assert(t, aceIsTrivial(acl), "%o, directory %v: not trivial", mode, dir)
 			if mode < 0o1000 {
 				buf, err := json.Marshal(acl)
@@ -57,6 +64,40 @@ func TestACETrivialACL(t *testing.T) {
 		}
 	}
 	rtest.Equals(t, "0ece452bcb57c318f2e51ef0398807c667fa6f6b7c34e5f6abf71272aaf4545e", hex.EncodeToString(digest.Sum(nil)))
+}
+
+// The modes of ACLs of three entries that each allow or deny owner@, group@ or
+// everyone@ some of read, write and execute, a line each: as illumos' own
+// zfs_mode_compute() makes them, compiled, and as rustic_core does
+// (modes_of_acls).
+func TestACEMode(t *testing.T) {
+	var entries []aceEntry
+	for _, flags := range []uint16{aceOwner, aceGroup | aceIdentifierGroup, aceEveryone} {
+		for _, typ := range []uint16{aceAccessAllowed, aceAccessDenied} {
+			for rights := range 8 {
+				e := aceEntry{Flags: flags, Type: typ}
+				if rights&4 != 0 {
+					e.Mask |= aceReadData
+				}
+				if rights&2 != 0 {
+					e.Mask |= aceWriteData
+				}
+				if rights&1 != 0 {
+					e.Mask |= aceExecute
+				}
+				entries = append(entries, e)
+			}
+		}
+	}
+	digest := sha256.New()
+	for _, a := range entries {
+		for _, b := range entries {
+			for _, c := range entries {
+				_, _ = fmt.Fprintf(digest, "%o\n", aceMode([]aceEntry{a, b, c}))
+			}
+		}
+	}
+	rtest.Equals(t, "6d56f813aac0ee0027c1994b89beb2ec6c67f304d335206348eca31102130177", hex.EncodeToString(digest.Sum(nil)))
 }
 
 // illumosACLs are ACLs, each with its file's mode: whether a backup keeps it
@@ -89,6 +130,27 @@ const illumosACLs = `[{"what":"a new file","mode":"0644","acl":[
   {"who":0,"mask":1966495,"flags":4096},
   {"who":0,"mask":1179785,"flags":8256},
   {"who":0,"mask":1179785,"flags":16384}]},
+{"what":"a file made 0666 under umask 022 on Linux, with acltype=posix","mode":"0644","acl":[
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179791,"flags":8256},
+  {"who":4294967295,"mask":1179791,"flags":16384}]},
+{"what":"a directory made 0777 there","mode":"0755","dir":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179887,"flags":8256},
+  {"who":4294967295,"mask":1179887,"flags":16384}]},
+{"what":"a file made 0666 there by ZFS 2.2, which gives it a directory's entries","mode":"0644","acl":[
+  {"who":4294967295,"mask":1966559,"flags":4096},
+  {"who":4294967295,"mask":1179855,"flags":8256},
+  {"who":4294967295,"mask":1179855,"flags":16384}]},
+{"what":"a file made by ZFS 2.2 on Linux, with acltype=off","mode":"0644","acl":[
+  {"who":4294967295,"mask":1966559,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a file made 0666 there in a directory that hands an entry down","mode":"0644","acl":[
+  {"who":4294967295,"mask":1179785,"flags":8384},
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179791,"flags":8256},
+  {"who":4294967295,"mask":1179791,"flags":16384}]},
 {"what":"a log its group may only append to","mode":"0640","kept":true,"lost":true,"acl":[
   {"who":4294967295,"mask":1966495,"flags":4096},
   {"who":4294967295,"mask":1179789,"flags":8256},
@@ -133,10 +195,13 @@ const illumosACLs = `[{"what":"a new file","mode":"0644","acl":[
   {"who":4294967295,"mask":1179817,"flags":8256},
   {"who":4294967295,"mask":1179817,"flags":16387}]}]`
 
-// QA 33: a backup leaves out the ACL the mode gives, and no other.  Before,
-// it left out any that aceIsTrivial calls so, and a restore gave the file the
-// mode's: the group of a log it may only append to could no longer append.
-func TestACEGivenByMode(t *testing.T) {
+// QA 33: what a backup records of each of illumosACLs, in its file's node and
+// as an extended attribute's: nothing of the one its mode gives, or of a
+// trivial one of another mode, which a restore would give the file; any other
+// whole, with its SIDs.  Before, it left out any that aceIsTrivial calls so,
+// and a restore gave the file the mode's: the group of a log it may only append
+// to could no longer append.
+func TestACLsAsABackupRecordsThem(t *testing.T) {
 	var examples []struct {
 		What string     `json:"what"`
 		Mode string     `json:"mode"`
@@ -146,13 +211,37 @@ func TestACEGivenByMode(t *testing.T) {
 		ACL  []aceEntry `json:"acl"`
 	}
 	rtest.OK(t, json.Unmarshal([]byte(illumosACLs), &examples))
-	rtest.Equals(t, 16, len(examples))
+	rtest.Equals(t, 21, len(examples))
+	nameSIDs := func(acl []aceEntry) {
+		for i := range acl {
+			acl[i].SID = fmt.Sprintf("S-1-5-%d", acl[i].Mask)
+		}
+	}
 	for _, e := range examples {
 		t.Run(e.What, func(t *testing.T) {
+			rtest.Equals(t, e.Kept && !e.Lost, !aceIsTrivial(e.ACL))
+			var want []aceEntry
+			if e.Kept {
+				want = slices.Clone(e.ACL)
+				nameSIDs(want)
+			}
+
 			mode, err := strconv.ParseUint(e.Mode, 8, 32)
 			rtest.OK(t, err)
-			rtest.Equals(t, e.Kept, !aceGivenByMode(e.ACL, uint32(mode), e.Dir))
-			rtest.Equals(t, e.Kept && !e.Lost, !aceIsTrivial(e.ACL))
+			node := &data.Node{Type: data.NodeTypeFile, Mode: os.FileMode(mode)}
+			if e.Dir {
+				node.Type = data.NodeTypeDir
+			}
+			rtest.OK(t, nodeRecordACL(node, slices.Clone(e.ACL), nameSIDs))
+			var got []aceEntry
+			ok, err := node.GenericAttribute(data.TypeIllumosACL, &got)
+			rtest.OK(t, err)
+			rtest.Equals(t, e.Kept, ok)
+			rtest.Equals(t, want, got)
+
+			if !e.Dir {
+				rtest.Equals(t, want, aceRecorded(e.ACL, uint32(mode), false, nameSIDs))
+			}
 		})
 	}
 }

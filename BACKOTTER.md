@@ -60,7 +60,13 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     `everyone@`, as `acl_strip(3SEC)` builds it), is not kept: a new file's
     or directory's on ZFS, and that of one whose mode was set, whatever
     `aclmode` and `aclinherit` are, unless entries were added or its
-    directory handed some down.  Up to 0.20.0+backotter.4 a backup left out
+    directory handed some down.  Nor is one without a `+` in `ls(1)` that
+    says another mode than the file's.  illumos makes none, but a file made
+    on Linux, in a dataset received from there, can have one: with
+    `acltype=posix` ZFS builds the ACL there from the mode asked for, and
+    then takes the umask off the mode alone, so a 0644 file has 0666's.
+    Set after the mode, it would open the restored file to everyone.
+    Up to 0.20.0+backotter.4 a backup left out
     every ACL that `ls(1)` shows no `+` for, though one can differ from the
     mode's: a log its group may append to but not write, a directory whose
     group may add files but delete none, `owner@` alone.  The restored file
@@ -95,8 +101,8 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   - `illumos.xattr_meta`: the owner, group, mode, times and ACL of each of
     a file's extended attributes (attribute files, `runat(1)`), by name:
     `{"note":{"uid":1500,"gid":1501,"mode":416,"mtime":"2001-09-09T01:46:40.123456789Z","atime":"2001-09-09T01:46:40Z","acl":[...]}}`,
-    the times in the form of the node's, `"acl"` only when it isn't the
-    one the mode gives, in `illumos.acl`'s form, SIDs included.  Written
+    the times in the form of the node's, `"acl"` only when it is kept, as
+    `illumos.acl` is, in that form, SIDs included.  Written
     for every file with extended attributes, before their values are read:
     that read moves each attribute's atime (illumos has no `O_NOATIME`), so
     the next backup keeps the time of this one's read, and a file with

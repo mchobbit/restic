@@ -10,8 +10,8 @@ import "time"
 // that it is tested on any OS; the file access is in xattrmeta_illumos.go.
 
 // xattrMeta is the metadata of one attribute file.  The times are in UTC, in
-// the form of a node's mtime; the ACL is there only when it isn't the one the
-// mode gives (aceGivenByMode), as illumos.acl.
+// the form of a node's mtime; the ACL is there only when a backup doesn't leave
+// it out (aceLeftOut), as illumos.acl.
 type xattrMeta struct {
 	UID   uint32     `json:"uid"`
 	GID   uint32     `json:"gid"`

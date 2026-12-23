@@ -77,10 +77,7 @@ func readXattrMeta(dirfd int, path, name string, sids *sidNamer) (xattrMeta, boo
 		debug.Log("no ACL for %v: %v", attrPath(path, name), err)
 		return meta, true
 	}
-	if len(entries) > 0 && !aceGivenByMode(entries, meta.Mode, false) {
-		sids.aces(entries)
-		meta.ACL = entries
-	}
+	meta.ACL = aceRecorded(entries, meta.Mode, false, sids.aces)
 	return meta, true
 }
 
