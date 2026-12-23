@@ -457,7 +457,8 @@ func sameXattrs(a, b []data.ExtendedAttribute, selected func(string) bool) bool 
 // (fs.SameBirthTime: on FreeBSD and NetBSD a backup records one for every
 // file, which a node from elsewhere hasn't got), nor, unless the snapshot is
 // from BackOtter (fromBackOtter), one that node hasn't got: that is
-// unknown, and the restore leaves what the file has.
+// unknown, and the restore leaves what the file has.  Nor an illumos ACL an
+// older BackOtter left out of a snapshot (fs.WithoutACLsLeftOut).
 func sameGenericAttributes(now, node *data.Node, fromBackOtter bool) bool {
 	for name := range node.GenericAttributes {
 		if _, ok := now.GenericAttributes[name]; !ok && !skippedGenericAttribute(name) {
@@ -469,6 +470,9 @@ func sameGenericAttributes(now, node *data.Node, fromBackOtter bool) bool {
 			continue
 		}
 		vnode, ok := node.GenericAttributes[name]
+		if vnow = fs.WithoutACLsLeftOut(name, vnow, vnode); vnow == nil {
+			continue
+		}
 		if !ok {
 			if fromBackOtter {
 				return false

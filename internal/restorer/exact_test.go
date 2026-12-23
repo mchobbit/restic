@@ -96,6 +96,45 @@ func TestSameMetadataIgnoresWhatARestoreCantSet(t *testing.T) {
 	rtest.Assert(t, !sameMetadata(flags, attrs(), true, true, all), "flags now, a snapshot from BackOtter")
 }
 
+// QA 33: an illumos ACL that an older BackOtter left out of a snapshot though
+// it isn't the mode's is no difference where the node has none, for a file or
+// an extended attribute: setting the metadata would take it off, and the file
+// may have had it at backup.  One every BackOtter kept still is, and so is any
+// where the node has another.
+func TestSameMetadataACLAnOlderBackupLeftOut(t *testing.T) {
+	// A file of mode 0640: its group may append, too; user 60001 read.
+	const (
+		appends = `[{"who":4294967295,"mask":1966495,"flags":4096},{"who":4294967295,"mask":1179789,"flags":8256},{"who":4294967295,"mask":1179784,"flags":16384}]`
+		named   = `[{"who":60001,"mask":1},{"who":4294967295,"mask":1179789,"flags":8256},{"who":4294967295,"mask":1179784,"flags":16384}]`
+	)
+	file := func(acl string) *data.Node {
+		n := exactTestNode(0o640)
+		if acl != "" {
+			n.GenericAttributes = map[data.GenericAttributeType]json.RawMessage{data.TypeIllumosACL: json.RawMessage(acl)}
+		}
+		return n
+	}
+	attribute := func(acl string) *data.Node {
+		meta := `"uid":0,"gid":0,"mode":416,"mtime":"2001-09-09T01:46:40Z","atime":"2001-09-09T01:46:40Z"`
+		if acl != "" {
+			meta += `,"acl":` + acl
+		}
+		n := exactTestNode(0o640, "note", "n")
+		n.GenericAttributes = map[data.GenericAttributeType]json.RawMessage{data.TypeIllumosXattrMeta: json.RawMessage(`{"note":{` + meta + `}}`)}
+		return n
+	}
+	for what, with := range map[string]func(string) *data.Node{"a file": file, "an attribute": attribute} {
+		same := func(now, want string) bool {
+			return sameMetadata(with(now), with(want), true, true, func(string) bool { return true })
+		}
+		rtest.Assert(t, same(appends, ""), "%v: an ACL an older backup left out differs", what)
+		rtest.Assert(t, !same(named, ""), "%v: a named user's entry matches none", what)
+		rtest.Assert(t, !same("", appends), "%v: no ACL matches the node's", what)
+		rtest.Assert(t, !same(appends, named), "%v: another ACL matches", what)
+		rtest.Assert(t, same(appends, appends), "%v: the same ACL differs", what)
+	}
+}
+
 // Every difference a restore would set keeps metadata from matching.
 func TestSameMetadataSeesEveryDifference(t *testing.T) {
 	all := func(string) bool { return true }

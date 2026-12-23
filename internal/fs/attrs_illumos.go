@@ -194,7 +194,7 @@ func nodeFillACL(node *data.Node, path string, sids *sidNamer) error {
 		}
 		return err
 	}
-	if len(entries) == 0 || aceIsTrivial(entries) {
+	if len(entries) == 0 || aceGivenByMode(entries, uint32(node.Mode.Perm()), node.Type == data.NodeTypeDir) {
 		return nil
 	}
 	sids.aces(entries)

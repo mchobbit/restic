@@ -1,7 +1,10 @@
 package fs
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"testing"
 
 	rtest "github.com/restic/restic/internal/test"
@@ -32,6 +35,126 @@ func TestACEIsTrivial(t *testing.T) {
 	writeACL := append([]aceEntry(nil), trivial...)
 	writeACL[2].Mask |= aceWriteACL
 	rtest.Assert(t, !aceIsTrivial(writeACL), "everyone@ allowed write_acl is trivial")
+}
+
+// The ACL of every mode, for a file and a directory: as illumos'
+// acl_trivial_create() builds them, and rustic_core's trivial() (its
+// trivial_of_modes has the same digest, of the same JSON, a line each).  A
+// backup leaves each out, the set-user-ID, set-group-ID and sticky bits said
+// or not.
+func TestACETrivialACL(t *testing.T) {
+	digest := sha256.New()
+	for mode := uint32(0); mode < 0o10000; mode++ {
+		for _, dir := range []bool{false, true} {
+			acl := aceTrivialACL(mode, dir)
+			rtest.Assert(t, aceGivenByMode(acl, mode, dir), "%o, directory %v: not the mode's", mode, dir)
+			rtest.Assert(t, aceIsTrivial(acl), "%o, directory %v: not trivial", mode, dir)
+			if mode < 0o1000 {
+				buf, err := json.Marshal(acl)
+				rtest.OK(t, err)
+				digest.Write(append(buf, '\n'))
+			}
+		}
+	}
+	rtest.Equals(t, "0ece452bcb57c318f2e51ef0398807c667fa6f6b7c34e5f6abf71272aaf4545e", hex.EncodeToString(digest.Sum(nil)))
+}
+
+// illumosACLs are ACLs, each with its file's mode: whether a backup keeps it
+// ("kept"), and whether one left it out before QA 33 all the same ("lost").
+// The table is in BackOtter's rustic too (ACLS in rustic_core's
+// illumos_acl.rs), since both record the same for a file.
+const illumosACLs = `[{"what":"a new file","mode":"0644","acl":[
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a new directory","mode":"0755","dir":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179817,"flags":8256},
+  {"who":4294967295,"mask":1179817,"flags":16384}]},
+{"what":"a set-user-ID program","mode":"4755","acl":[
+  {"who":4294967295,"mask":1966527,"flags":4096},
+  {"who":4294967295,"mask":1179817,"flags":8256},
+  {"who":4294967295,"mask":1179817,"flags":16384}]},
+{"what":"a sticky directory","mode":"1777","dir":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179887,"flags":8256},
+  {"who":4294967295,"mask":1179887,"flags":16384}]},
+{"what":"a file its group may read less of than everyone","mode":"0604","acl":[
+  {"who":4294967295,"mask":1,"flags":4096},
+  {"who":4294967295,"mask":1,"flags":8256,"type":1},
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179784,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a new file, the ids of owner@, group@ and everyone@ not -1","mode":"0644","acl":[
+  {"who":0,"mask":1966495,"flags":4096},
+  {"who":0,"mask":1179785,"flags":8256},
+  {"who":0,"mask":1179785,"flags":16384}]},
+{"what":"a log its group may only append to","mode":"0640","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179789,"flags":8256},
+  {"who":4294967295,"mask":1179784,"flags":16384}]},
+{"what":"a directory its group may add files to, but not delete from","mode":"0770","dir":true,"kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179819,"flags":8256},
+  {"who":4294967295,"mask":1179784,"flags":16384}]},
+{"what":"a file with an entry for owner@ alone","mode":"0600","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966495,"flags":4096}]},
+{"what":"a file whose owner may not change its ACL","mode":"0644","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":262144,"flags":4096,"type":1},
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a file whose owner isn't given write_owner","mode":"0644","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1442207,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a file whose entries its directory handed down","mode":"0644","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966495,"flags":4224},
+  {"who":4294967295,"mask":1179785,"flags":8384},
+  {"who":4294967295,"mask":1179785,"flags":16512}]},
+{"what":"a directory made before write implied delete_child","mode":"0755","dir":true,"kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":1966527,"flags":4096},
+  {"who":4294967295,"mask":1179817,"flags":8256},
+  {"who":4294967295,"mask":1179817,"flags":16384}]},
+{"what":"a file with the six entries OpenSolaris gave one","mode":"0644","kept":true,"lost":true,"acl":[
+  {"who":4294967295,"mask":32,"flags":4096,"type":1},
+  {"who":4294967295,"mask":786711,"flags":4096},
+  {"who":4294967295,"mask":38,"flags":8256,"type":1},
+  {"who":4294967295,"mask":1,"flags":8256},
+  {"who":4294967295,"mask":786742,"flags":16384,"type":1},
+  {"who":4294967295,"mask":1179785,"flags":16384}]},
+{"what":"a file user 60001 may read","mode":"0640","kept":true,"acl":[
+  {"who":60001,"mask":1},
+  {"who":4294967295,"mask":1966495,"flags":4096},
+  {"who":4294967295,"mask":1179785,"flags":8256},
+  {"who":4294967295,"mask":1179784,"flags":16384}]},
+{"what":"a directory that hands entries down","mode":"0755","dir":true,"kept":true,"acl":[
+  {"who":4294967295,"mask":1966591,"flags":4096},
+  {"who":4294967295,"mask":1179817,"flags":8256},
+  {"who":4294967295,"mask":1179817,"flags":16387}]}]`
+
+// QA 33: a backup leaves out the ACL the mode gives, and no other.  Before,
+// it left out any that aceIsTrivial calls so, and a restore gave the file the
+// mode's: the group of a log it may only append to could no longer append.
+func TestACEGivenByMode(t *testing.T) {
+	var examples []struct {
+		What string     `json:"what"`
+		Mode string     `json:"mode"`
+		Dir  bool       `json:"dir"`
+		Kept bool       `json:"kept"`
+		Lost bool       `json:"lost"`
+		ACL  []aceEntry `json:"acl"`
+	}
+	rtest.OK(t, json.Unmarshal([]byte(illumosACLs), &examples))
+	rtest.Equals(t, 16, len(examples))
+	for _, e := range examples {
+		t.Run(e.What, func(t *testing.T) {
+			mode, err := strconv.ParseUint(e.Mode, 8, 32)
+			rtest.OK(t, err)
+			rtest.Equals(t, e.Kept, !aceGivenByMode(e.ACL, uint32(mode), e.Dir))
+			rtest.Equals(t, e.Kept && !e.Lost, !aceIsTrivial(e.ACL))
+		})
+	}
 }
 
 func TestACESID(t *testing.T) {

@@ -56,6 +56,19 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     a SID (a user or group with an ephemeral id, above 2147483647, and not
     `owner@`, `group@` or `everyone@`) has the SID too, in `"sid"`, which
     older readers ignore: `{"who":2147483650,"mask":1,"sid":"S-1-5-21-1111-2222-3333-1004"}`.
+    The ACL the mode gives, entry for entry (`owner@`, `group@` and
+    `everyone@`, as `acl_strip(3SEC)` builds it), is not kept: a new file's
+    or directory's on ZFS, and that of one whose mode was set, whatever
+    `aclmode` and `aclinherit` are, unless entries were added or its
+    directory handed some down.  Up to 0.20.0+backotter.4 a backup left out
+    every ACL that `ls(1)` shows no `+` for, though one can differ from the
+    mode's: a log its group may append to but not write, a directory whose
+    group may add files but delete none, `owner@` alone.  The restored file
+    got the mode's, without a warning.  Such a snapshot doesn't say which
+    files had one, so where a node has no ACL `restore --exact` leaves one
+    that the file has, as no difference.  An ACL that says the mode's
+    rights in other entries, as OpenSolaris gave every file, is kept too:
+    that costs a little space, never metadata.
   - `illumos.owner_sid`, `illumos.group_sid`: the SID a file's owner or
     group is, as a string (`"S-1-5-21-1111-2222-3333-1001"`), when its uid
     or gid is ephemeral.  See "SIDs on illumos" below.
@@ -82,8 +95,8 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   - `illumos.xattr_meta`: the owner, group, mode, times and ACL of each of
     a file's extended attributes (attribute files, `runat(1)`), by name:
     `{"note":{"uid":1500,"gid":1501,"mode":416,"mtime":"2001-09-09T01:46:40.123456789Z","atime":"2001-09-09T01:46:40Z","acl":[...]}}`,
-    the times in the form of the node's, `"acl"` only when the ACL says
-    more than the mode, in `illumos.acl`'s form, SIDs included.  Written
+    the times in the form of the node's, `"acl"` only when it isn't the
+    one the mode gives, in `illumos.acl`'s form, SIDs included.  Written
     for every file with extended attributes, before their values are read:
     that read moves each attribute's atime (illumos has no `O_NOATIME`), so
     the next backup keeps the time of this one's read, and a file with
@@ -181,7 +194,7 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     FFSv1).  Not on Linux, which can't set one, nor OpenBSD or DragonFly,
     which keep none.
   A file only gets an attribute when it has something the mode doesn't say
-  (flags, a non-trivial ACL, a project ID, holes), so trees of ordinary
+  (flags, an ACL not the mode's, a project ID, holes), so trees of ordinary
   files are what stock restic writes, except that files with holes carry
   `unix.sparse`, and on FreeBSD, NetBSD and illumos every file its birth
   time (and atimes are real with `--with-atime`, as in stock restic).  On
@@ -589,7 +602,8 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     IDs when not root; with `--ownership-by-name` as root nothing matches.
     A generic attribute the node lacks counts only in a snapshot from
     BackOtter (where it was none); in another it is unknown, and left as
-    the file has it.  A birth time counts only where both have one:
+    the file has it, as is an illumos ACL an older BackOtter left out
+    (`illumos.acl`, above).  A birth time counts only where both have one:
     FreeBSD and NetBSD record one for every file, which a node from
     elsewhere lacks, and since they can only lower a birth time (above),
     one at or before both the node's and its mtime is what a restore would

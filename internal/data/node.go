@@ -61,7 +61,7 @@ const (
 	TypeFreeBSDACLDefault GenericAttributeType = "freebsd.acl_default"
 	// TypeFreeBSDACLNFS4 is the GenericAttributeType used for storing a FreeBSD file's NFSv4 ACL, when it says more than its mode.
 	TypeFreeBSDACLNFS4 GenericAttributeType = "freebsd.acl_nfs4"
-	// TypeIllumosACL is the GenericAttributeType used for storing an illumos file's ACL (ZFS's NFSv4-style ACEs), when it says more than its mode.
+	// TypeIllumosACL is the GenericAttributeType used for storing an illumos file's ACL (ZFS's NFSv4-style ACEs), unless it is the one its mode gives.
 	TypeIllumosACL GenericAttributeType = "illumos.acl"
 	// TypeIllumosSystemAttributes is the GenericAttributeType used for storing an illumos file's system attributes (immutable, appendonly, nounlink, nodump, hidden, ...; chmod(1)'s S+v), as a bitmask.
 	TypeIllumosSystemAttributes GenericAttributeType = "illumos.system_attributes"

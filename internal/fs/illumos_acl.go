@@ -1,15 +1,20 @@
 package fs
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/restic/restic/internal/data"
 )
 
 // illumos ACLs, as ZFS keeps them: NFSv4-style ACEs (ace_t in <sys/acl.h>),
-// and the rule illumos uses to tell a trivial ACL, one the mode says all of,
-// from one worth keeping.  Plain Go, so that it is tested on any OS; the
-// library calls are in attrs_illumos.go.
+// the ACL a file's mode gives it, which a backup leaves out, and the rule
+// illumos uses to call an ACL trivial.  Plain Go, so that it is tested on any
+// OS; the library calls are in attrs_illumos.go.
 
 const (
 	// a_type
@@ -27,8 +32,12 @@ const (
 	aceEveryone          = 0x4000
 	aceTypeFlags         = aceOwner | aceGroup | aceEveryone | aceIdentifierGroup
 	aceInheritanceFlags  = aceFileInherit | aceDirectoryInherit | aceNoPropagate | aceInheritOnly
+	aceReadData          = 0x00000001
 	aceWriteData         = 0x00000002
+	aceAppendData        = 0x00000004
+	aceReadNamedAttrs    = 0x00000008
 	aceWriteNamedAttrs   = 0x00000010
+	aceExecute           = 0x00000020
 	aceDeleteChild       = 0x00000040
 	aceReadAttributes    = 0x00000080
 	aceWriteAttributes   = 0x00000100
@@ -36,6 +45,7 @@ const (
 	aceReadACL           = 0x00020000
 	aceWriteACL          = 0x00040000
 	aceWriteOwner        = 0x00080000
+	aceSynchronize       = 0x00100000
 	aceOwnerOnlyAllowed  = aceWriteOwner | aceWriteACL | aceWriteAttributes | aceWriteNamedAttrs
 	aceNeverDeniedByMode = aceReadACL | aceReadAttributes
 )
@@ -83,9 +93,13 @@ func splitSID(sid string) (string, uint32, error) {
 	return sid[:i], uint32(rid), nil
 }
 
-// aceIsTrivial is ace_trivial_common() from illumos' acl_common.c: whether an
-// ACL says no more than the file's mode, so that the mode alone restores it.
-// It's what ls(1) leaves the "+" off for.
+// aceIsTrivial is ace_trivial_common() from illumos' acl_common.c, by which
+// ls(1) leaves the "+" off, but for its check of the owner's own rights:
+// whether an ACL has entries for owner@, group@ and everyone@ alone, and none
+// of a kind no mode gives.  It can still say more than the mode does (a group
+// allowed append_data and not write_data), so a backup doesn't go by it but by
+// aceGivenByMode.  An older BackOtter's did, and left such an ACL out
+// (WithoutACLsLeftOut).
 func aceIsTrivial(acl []aceEntry) bool {
 	for _, e := range acl {
 		switch e.Flags & aceTypeFlags {
@@ -113,4 +127,106 @@ func aceIsTrivial(acl []aceEntry) bool {
 		}
 	}
 	return true
+}
+
+// aceTrivialACL is acl_trivial_create() from illumos' acl_common.c: the
+// trivial ACL of a file (a directory, if dir) with the permission bits mode,
+// which says what the mode says and no more.  It's what ZFS gives a new file:
+// owner@, group@ and everyone@ allowed what their bits say, before them owner@
+// allowed and then owner@ and group@ denied what a later class has and they
+// don't.
+func aceTrivialACL(mode uint32, dir bool) []aceEntry {
+	write := uint32(aceWriteData | aceAppendData)
+	if dir {
+		write |= aceDeleteChild
+	}
+	// The bits of one class (the owner's are shifted by 6, the group's by 3)
+	// as a mask.
+	class := func(shift int) (mask uint32) {
+		if mode>>shift&4 != 0 {
+			mask |= aceReadData
+		}
+		if mode>>shift&2 != 0 {
+			mask |= write
+		}
+		if mode>>shift&1 != 0 {
+			mask |= aceExecute
+		}
+		return mask
+	}
+	owner, group, everyone := class(6), class(3), class(0)
+
+	var acl []aceEntry
+	add := func(mask uint32, flags, typ uint16) {
+		acl = append(acl, aceEntry{Who: math.MaxUint32, Mask: mask, Flags: flags, Type: typ})
+	}
+	if allow := owner &^ group & everyone; allow != 0 {
+		add(allow, aceOwner, aceAccessAllowed)
+	}
+	if deny := (group | everyone) &^ owner; deny != 0 {
+		add(deny, aceOwner, aceAccessDenied)
+	}
+	if deny := everyone &^ group; deny != 0 {
+		add(deny, aceGroup|aceIdentifierGroup, aceAccessDenied)
+	}
+	const basic = aceReadACL | aceReadAttributes | aceReadNamedAttrs | aceSynchronize
+	add(owner|basic|aceOwnerOnlyAllowed, aceOwner, aceAccessAllowed)
+	add(group|basic, aceGroup|aceIdentifierGroup, aceAccessAllowed)
+	add(everyone|basic, aceEveryone, aceAccessAllowed)
+	return acl
+}
+
+// aceGivenByMode tells whether acl is the one the permission bits mode give a
+// file (a directory, if dir), aceTrivialACL's, entry for entry.  The mode
+// alone restores that one, so a backup leaves it out, and no other.  Whatever
+// ZFS's aclmode and aclinherit are, a new file has it, and one whose mode was
+// set, unless entries were added or its directory handed some down.  (An ACL
+// that says the mode's rights in other entries, as OpenSolaris gave every
+// file, counts as another here, and is kept: that costs a little space, never
+// metadata.)
+func aceGivenByMode(acl []aceEntry, mode uint32, dir bool) bool {
+	return slices.EqualFunc(acl, aceTrivialACL(mode, dir), func(a, b aceEntry) bool {
+		// owner@, group@ and everyone@ carry no id; don't let a file
+		// system's choice of filler for it matter.
+		a.Who = b.Who
+		return a == b
+	})
+}
+
+// WithoutACLsLeftOut returns now, the value of the generic attribute name a
+// backup would record for a file, without the illumos ACLs that want, its
+// node's value (nil if it has none), lacks and an older BackOtter left out of
+// a snapshot though they aren't the mode's (aceIsTrivial); nil when nothing is
+// left.  The file may have had such an ACL at backup, so restore --exact
+// doesn't count it as a difference: setting the file's metadata would take it
+// off (chmod(2)).
+func WithoutACLsLeftOut(name data.GenericAttributeType, now, want json.RawMessage) json.RawMessage {
+	switch {
+	case name == data.TypeIllumosACL && want == nil:
+		var acl []aceEntry
+		if json.Unmarshal(now, &acl) == nil && aceIsTrivial(acl) {
+			return nil
+		}
+	case name == data.TypeIllumosXattrMeta && want != nil:
+		var metas, wanted map[string]xattrMeta
+		if json.Unmarshal(now, &metas) != nil || json.Unmarshal(want, &wanted) != nil {
+			return now
+		}
+		leftOut := false
+		for attr, meta := range metas {
+			w, ok := wanted[attr]
+			if ok && len(meta.ACL) > 0 && len(w.ACL) == 0 && aceIsTrivial(meta.ACL) {
+				meta.ACL = nil
+				metas[attr] = meta
+				leftOut = true
+			}
+		}
+		if !leftOut {
+			return now
+		}
+		if buf, err := json.Marshal(metas); err == nil {
+			return buf
+		}
+	}
+	return now
 }
