@@ -305,6 +305,33 @@ func acesWithIDs(attr data.GenericAttributeType, entries []aceEntry) *SIDWarning
 	return warning
 }
 
+// ClearACLs takes the ACL off the file at path, and off each of its extended
+// attributes, where node has none for it, in a snapshot that would have it
+// (data.Snapshot.MayLackACLs).  It goes before NodeRestoreMetadata, whose
+// chmod(2) can keep that ACL, or fail for it (aceBeforeChmod).  A failure is
+// only logged: chmod(2) needs the same right, so it fails too and says why.
+func ClearACLs(node *data.Node, path string) {
+	if node.Type == data.NodeTypeSymlink {
+		return
+	}
+	if _, ok := node.GenericAttributes[data.TypeIllumosACL]; !ok {
+		clearACL(pathACL(path), uint32(node.Mode.Perm()), node.Type == data.NodeTypeDir)
+	}
+	clearXattrACLs(node, path)
+}
+
+// clearACL is ClearACLs for one file or directory (dir) or extended attribute,
+// which gets the mode mode next.
+func clearACL(a aclCall, mode uint32, dir bool) {
+	acl, err := a.get()
+	if err == nil {
+		err = a.set(aceBeforeChmod(acl, mode, dir))
+	}
+	if err != nil {
+		debug.Log("ACL of %v not taken off: %v", a.path, err)
+	}
+}
+
 // nodeRestoreACLs restores the ACL.  It runs after the mode is set, since
 // chmod(2) rewrites a ZFS ACL.
 func nodeRestoreACLs(node *data.Node, path string) error {

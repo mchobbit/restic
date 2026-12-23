@@ -262,6 +262,29 @@ func nodeRecordACL(node *data.Node, acl []aceEntry, nameSIDs func([]aceEntry)) e
 	return node.SetGenericAttribute(data.TypeIllumosACL, acl)
 }
 
+// aceBeforeChmod returns the ACL a restore gives a file (a directory, if dir)
+// that has acl, and had none in the snapshot, before chmod(2) gives it the
+// permission bits mode.  It is nil if acl is one that a mode gives, this or
+// another: that one chmod(2) replaces whole, whatever ZFS's aclmode is.
+//
+// Any other can't be left to it.  Under passthrough and groupmask it keeps the
+// entries that name a user or group, or are inheritable.  Under restricted it
+// fails for a file with those, and for one whose owner@ is denied a right of
+// aceOwnerOnlyAllowed or isn't given it, which aceIsTrivial doesn't look at.
+//
+// It is the ACL mode gives, with the owner's read and write (a directory's
+// search, too) added until then: the restore may still need them.
+func aceBeforeChmod(acl []aceEntry, mode uint32, dir bool) []aceEntry {
+	// One that a mode gives is that of the mode it says, no other.
+	if len(acl) == 0 || aceGivenByMode(acl, aceMode(acl), dir) {
+		return nil
+	}
+	if dir {
+		return aceTrivialACL(mode|0o700, true)
+	}
+	return aceTrivialACL(mode|0o600, false)
+}
+
 // WithoutACLsLeftOut returns now, the value of the generic attribute name a
 // backup would record for a file, without the illumos ACLs that want, its
 // node's value (nil if it has none), lacks and an older BackOtter left out of

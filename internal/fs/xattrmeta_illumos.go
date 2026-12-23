@@ -81,6 +81,33 @@ func readXattrMeta(dirfd int, path, name string, sids *sidNamer) (xattrMeta, boo
 	return meta, true
 }
 
+// clearXattrACLs is ClearACLs for the extended attributes of the file at path:
+// those that nodeRestoreXattrMeta gives their metadata, and that have no ACL
+// in it.
+func clearXattrACLs(node *data.Node, path string) {
+	var metas map[string]xattrMeta
+	if ok, err := node.GenericAttribute(data.TypeIllumosXattrMeta, &metas); !ok || err != nil {
+		return
+	}
+	dir, _ := attrDir(path)
+	if dir == nil {
+		return
+	}
+	defer func() { _ = dir.Close() }()
+	for _, attr := range node.ExtendedAttributes {
+		meta, ok := metas[attr.Name]
+		if !ok || len(meta.ACL) > 0 {
+			continue
+		}
+		fd, err := unix.Openat(int(dir.Fd()), attr.Name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			continue // one the file hasn't yet has nothing to take off
+		}
+		clearACL(fdACL(fd, attrPath(path, attr.Name)), meta.Mode, false)
+		_ = unix.Close(fd)
+	}
+}
+
 // nodeRestoreXattrMeta gives the extended attributes of the file at path,
 // restored by now, their metadata.  One without a value in node (none was
 // kept, or the restore left it out) is left alone, as is a file system

@@ -428,6 +428,11 @@ func (res *Restorer) restoreNodeMetadataTo(node *data.Node, target, location str
 		return nil
 	}
 	res.clearRestrictingFlags(node, target)
+	// BackOtter: a node without an illumos ACL had the one its mode gives, in
+	// a snapshot that has every other: the file's own comes off first.
+	if !res.sn.MayLackACLs() {
+		fs.ClearACLs(node, target)
+	}
 	debug.Log("restoreNodeMetadata %v %v %v", node.Name, target, location)
 	err := fs.NodeRestoreMetadata(node, target, res.Warn, res.XattrSelectFilter, res.opts.OwnershipByName)
 	if err != nil {

@@ -76,9 +76,24 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     0.12.0+backotter.10 left them out (`data.Snapshot.MayLackACLs`).  Such
     a snapshot doesn't say which files had one, so where a node has no ACL
     `restore --exact` leaves one that the file has, as no difference; from
-    a later one it takes it off, since the source had none.  An ACL that
-    says a mode's rights in other entries, as OpenSolaris gave every file,
-    is kept too: that costs a little space, never metadata.
+    a later one it takes it off, since the source had none.  So does every
+    restore from a later one, before it sets the mode (`fs.ClearACLs`): a
+    file with an ACL that no mode gives gets the mode's own, with `acl(2)`,
+    and so does an extended attribute (`illumos.xattr_meta`).  `chmod(2)`
+    alone takes every ACL off only under ZFS's default `aclmode=discard`.
+    Under `passthrough` and `groupmask` it keeps the entries for a user or
+    group and those to be handed down.  Under `restricted` it fails for a
+    file with such entries, or whose `owner@` is denied, or isn't given,
+    `write_acl`, `write_owner`, `write_attributes` or `write_xattr`.  An
+    ACL that says a mode's rights in other entries, as OpenSolaris gave
+    every file, is kept too: that costs a little space, never metadata.
+    Two kinds of file in a dataset that OpenZFS wrote on Linux with
+    `acltype=posix` don't come back as they were there, as with earlier
+    versions.  One whose ACL is narrower than its mode (`chmod 644 f;
+    setfacl -m u:bob:rw f`, where bob's entry makes the mode 0664) comes
+    back without it, so its group may write, as its mode says.  One whose
+    directory hands down an entry for a user or group keeps its ACL, which
+    can be wider than its mode.
   - `illumos.owner_sid`, `illumos.group_sid`: the SID a file's owner or
     group is, as a string (`"S-1-5-21-1111-2222-3333-1001"`), when its uid
     or gid is ephemeral.  See "SIDs on illumos" below.

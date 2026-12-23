@@ -246,6 +246,69 @@ func TestACLsAsABackupRecordsThem(t *testing.T) {
 	}
 }
 
+// QA 33: what a file with each of illumosACLs gets before chmod(2), where the
+// snapshot's had none: the ACL its new mode gives, unless it has some mode's
+// own, which chmod(2) replaces whole.  Before, each was left to chmod(2): under
+// aclmode=restricted that failed for one whose owner@ is denied write_acl, or
+// isn't given write_owner, and for one with a named or inheritable entry, which
+// passthrough and groupmask kept, and the ACL stayed, on every restore.
+func TestACLsOffBeforeChmod(t *testing.T) {
+	var examples []struct {
+		What string     `json:"what"`
+		Dir  bool       `json:"dir"`
+		Kept bool       `json:"kept"`
+		ACL  []aceEntry `json:"acl"`
+	}
+	rtest.OK(t, json.Unmarshal([]byte(illumosACLs), &examples))
+	// All of illumos' ace_trivial_common(): chmod(2) under restricted works on a
+	// file whose ACL passes.
+	chmodWorks := func(acl []aceEntry) bool {
+		var allowed, denied uint32
+		for _, e := range acl {
+			switch {
+			case e.Flags&aceOwner == 0:
+			case e.Type == aceAccessDenied:
+				denied |= e.Mask
+			default:
+				allowed |= e.Mask
+			}
+		}
+		return aceIsTrivial(acl) && denied&aceOwnerOnlyAllowed == 0 && allowed&aceOwnerOnlyAllowed == aceOwnerOnlyAllowed
+	}
+	for _, e := range examples {
+		t.Run(e.What, func(t *testing.T) {
+			acl := aceBeforeChmod(e.ACL, 0o644, e.Dir)
+			if acl == nil {
+				acl = e.ACL
+			}
+			rtest.Assert(t, chmodWorks(acl), "chmod(2) fails")
+
+			// The owner can still read and write it, until chmod(2).
+			want := aceTrivialACL(0o640, false)
+			if e.Dir {
+				want = aceTrivialACL(0o740, true)
+			}
+			for mode := range uint32(0o1000) {
+				if aceGivenByMode(e.ACL, mode, e.Dir) {
+					want = nil
+				}
+			}
+			rtest.Equals(t, want, aceBeforeChmod(e.ACL, 0o440, e.Dir))
+			// What a backup records now, --exact counts as a difference.
+			rtest.Assert(t, want != nil || !e.Kept, "stays")
+		})
+	}
+	for mode := range uint32(0o1000) {
+		for _, form := range []struct{ acl, dir bool }{{false, false}, {true, true}, {true, false}} {
+			acl := aceTrivialACL(mode, form.acl)
+			rtest.Assert(t, chmodWorks(acl), "%o %v: chmod(2) fails", mode, form)
+			rtest.Assert(t, aceBeforeChmod(acl, 0o644, form.dir) == nil, "%o %v: replaced", mode, form)
+		}
+	}
+	// UFS gives no entries.
+	rtest.Assert(t, aceBeforeChmod(nil, 0o644, false) == nil, "an ACL for a file without")
+}
+
 func TestACESID(t *testing.T) {
 	// The ACL of a file with usersid: and groupsid: entries (ls -V), as
 	// illumos.acl keeps it.
