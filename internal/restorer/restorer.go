@@ -93,6 +93,10 @@ type Restorer struct {
 	CloneSources *CloneSources
 	clonedFiles  uint64
 	clonedBytes  uint64
+	// notCloned is how many weren't, as their source hadn't their contents,
+	// firstNotCloned the location of the first (warnNotCloned).
+	notCloned      uint64
+	firstNotCloned string
 	// unbroken are the files, by location, whose hard link --exact
 	// couldn't break, left as they are (markUnbroken).
 	unbroken map[string]struct{}
@@ -1282,6 +1286,24 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 	// what the second pass replaces (removeReplacedEarly).
 	var inTheWay []secondPassReplacement
 
+	// BackOtter: the files to clone from others restored elsewhere
+	// (--clone-from), cloned together (cloneQueued) once there are
+	// cloneBatch, and the rest once the first pass is done.  By then a
+	// file's directory is there, and nothing but the clone changes the file
+	// before the second pass.
+	var toClone []*fileToClone
+	cloneQueued := func() error {
+		toWrite, err := res.cloneFiles(ctx, toClone)
+		if err != nil {
+			return err
+		}
+		toClone = nil
+		for _, f := range toWrite {
+			filerestorer.addFile(f.location, f.node.Content, int64(f.node.Size), f.matches, f.sparse, f.fresh)
+		}
+		return nil
+	}
+
 	// writeFile gives the file node at target its contents: cloned from a
 	// file restored elsewhere (--clone-from), or written by the file
 	// restorer, over those of its blobs that match already (matches).
@@ -1342,14 +1364,16 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 			// BackOtter: under --exact, a file restored elsewhere with
 			// the same contents (--clone-from) is cloned, not written; a
 			// clone that fails leaves the file as it was, to be written.
-			if res.cloneFromSources(node, target, location) {
-				action := ActionFileUpdated
-				if matches == nil {
-					action = ActionFileRestored
-				}
-				res.opts.Progress.AddProgress(location, action, node.Size, node.Size)
+			// It takes nothing before its data (cloneOK).
+			if src, ok := res.cloneSource(node, location); ok {
+				res.changeDir(filepath.Dir(target))
+				toClone = append(toClone, &fileToClone{src: src, target: target, location: location,
+					node: node, matches: matches, sparse: sparse, fresh: fresh})
 				res.trackFile(location, false)
 				restoredFileCount++
+				if len(toClone) >= cloneBatch {
+					return cloneQueued()
+				}
 				return nil
 			}
 		}
@@ -1521,6 +1545,10 @@ func (res *Restorer) RestoreTo(ctx context.Context, dst string) (uint64, error) 
 	}
 
 	if !res.opts.DryRun {
+		if err := cloneQueued(); err != nil {
+			return 0, err
+		}
+		res.warnNotCloned()
 		err = filerestorer.restoreFiles(ctx)
 		if err != nil {
 			return 0, err

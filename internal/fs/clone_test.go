@@ -30,6 +30,9 @@ func cloneTemps(t *testing.T, dir string, keep ...string) []string {
 	return temps
 }
 
+// unchecked is a check of a clone (CloneFile) that takes any.
+func unchecked(string) error { return nil }
+
 // assertFile checks that path holds data, and is still the file before was.
 func assertFile(t *testing.T, path, data string, before os.FileInfo, what string) {
 	t.Helper()
@@ -50,7 +53,7 @@ func TestCloneFileNeverOntoItsSource(t *testing.T) {
 	before, err := os.Lstat(f)
 	rtest.OK(t, err)
 	for _, dst := range []string{f, g} {
-		err := CloneFile(f, dst, 14)
+		err := CloneFile(f, dst, 14, unchecked)
 		rtest.Assert(t, err != nil, "%v: cloned onto its source", dst)
 		assertFile(t, dst, "snapshot 12345", before, dst)
 	}
@@ -79,7 +82,7 @@ func TestCloneFileUntouched(t *testing.T) {
 		{"a FIFO", fifo, dst, 0},
 	} {
 		done := make(chan error, 1)
-		go func() { done <- CloneFile(test.src, test.dst, test.size) }()
+		go func() { done <- CloneFile(test.src, test.dst, test.size, unchecked) }()
 		select {
 		case err := <-done:
 			rtest.Assert(t, err != nil, "%v: cloned", test.name)
@@ -97,7 +100,7 @@ func reflinksWork(t *testing.T, dir string) bool {
 	src, dst := filepath.Join(dir, ".probe-src"), filepath.Join(dir, ".probe-dst")
 	rtest.OK(t, os.WriteFile(src, []byte("probe"), 0o600))
 	defer func() { _ = os.Remove(src); _ = os.Remove(dst) }()
-	return CloneFile(src, dst, 5) == nil
+	return CloneFile(src, dst, 5, unchecked) == nil
 }
 
 // A clone replaces the destination, whose other names keep the old file; a
@@ -117,7 +120,7 @@ func TestCloneFileReplacesOrLeaves(t *testing.T) {
 	rtest.OK(t, err)
 	reflinks := reflinksWork(t, dir)
 
-	err = CloneFile(src, dst, 6)
+	err = CloneFile(src, dst, 6, unchecked)
 	if reflinks {
 		rtest.OK(t, err)
 		data, err := os.ReadFile(dst)
@@ -132,6 +135,32 @@ func TestCloneFileReplacesOrLeaves(t *testing.T) {
 	rtest.OK(t, err)
 	rtest.Equals(t, "decoy", string(data), "an entry named as a temporary file")
 	rtest.Equals(t, []string(nil), cloneTemps(t, dir, filepath.Base(decoy)))
+}
+
+// A clone that isn't what it should be, by the check it is given to, leaves
+// the destination as it was, and no temporary file.
+func TestCloneFileChecked(t *testing.T) {
+	dir := rtest.TempDir(t)
+	if !reflinksWork(t, dir) {
+		t.Skip("no reflinks here")
+	}
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	rtest.OK(t, os.WriteFile(src, []byte("source"), 0o644))
+	rtest.OK(t, os.WriteFile(dst, []byte("destination"), 0o644))
+	before, err := os.Lstat(dst)
+	rtest.OK(t, err)
+
+	wrong := errors.New("wrong contents")
+	err = CloneFile(src, dst, 6, func(clone string) error {
+		data, err := os.ReadFile(clone)
+		rtest.OK(t, err)
+		rtest.Equals(t, "source", string(data))
+		assertFile(t, dst, "destination", before, "while checked")
+		return wrong
+	})
+	rtest.Assert(t, errors.Is(err, wrong), "not the check's error: %v", err)
+	assertFile(t, dst, "destination", before, "after the check")
+	rtest.Equals(t, []string(nil), cloneTemps(t, dir))
 }
 
 // A file with other names gets a name of its own: a clone of it where the
@@ -202,7 +231,7 @@ func TestCloneTempFileLeft(t *testing.T) {
 	src, err := os.Open(dst)
 	rtest.OK(t, err)
 	rtest.OK(t, src.Close()) // a clone from it fails
-	err = cloneOver(src, dst)
+	err = cloneOver(src, dst, unchecked)
 	var left *TempFileLeftError
 	rtest.Assert(t, errors.As(err, &left), "no TempFileLeftError: %v", err)
 	rtest.Assert(t, errors.Is(err, unix.EBUSY), "not the removal's error: %v", err)

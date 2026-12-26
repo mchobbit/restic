@@ -21,13 +21,15 @@ const cloneTempPattern = ".bko-exact-*"
 // regular file src, sharing its extents (Linux's FICLONE), where the file
 // system can: restore --clone-from.  src must hold size bytes, and not be
 // dst itself (by another name either).  The clone is made in a new
-// temporary file in dst's directory and renamed over dst (cloneOver), so
-// that a clone that fails leaves dst as it was, contents, inode and all;
-// where the system can't clone at all, nothing is touched.  A dst with
+// temporary file in dst's directory and renamed over dst (cloneOver), once
+// check, given its path, finds nothing wrong: src may hold anything, or
+// change at any time, but nothing else writes to the clone.  So a clone
+// that fails leaves dst as it was, contents, inode and all; where the
+// system can't clone at all, nothing is touched.  A dst with
 // other names loses that name only: they keep the old file.  The clone's
 // metadata is a new file's; the restorer sets it after.  As in rustic-bko
 // (exact::clone_file).
-func CloneFile(src, dst string, size int64) error {
+func CloneFile(src, dst string, size int64, check func(clone string) error) error {
 	if !cloneSupported {
 		return &os.PathError{Op: "clone", Path: dst, Err: errCloneUnsupported}
 	}
@@ -42,7 +44,7 @@ func CloneFile(src, dst string, size int64) error {
 	if dfi, err := Lstat(dst); err == nil && os.SameFile(sfi, dfi) {
 		return fmt.Errorf("%v is %v itself", src, dst)
 	}
-	return cloneOver(s, dst)
+	return cloneOver(s, dst, check)
 }
 
 // BreakHardLink gives the existing regular file path, which has other names,
@@ -63,7 +65,7 @@ func BreakHardLink(path string) (cloned bool, err error) {
 				return err
 			}
 			defer func() { _ = f.Close() }()
-			return cloneOver(f, path)
+			return cloneOver(f, path, func(string) error { return nil })
 		}()
 		if err == nil {
 			return true, nil
@@ -115,10 +117,11 @@ var removeTemp = os.Remove
 
 // cloneOver clones src into a new temporary file in dst's directory, made
 // with O_EXCL (os.CreateTemp, which tries other names while one is taken),
-// and renames it over dst.  Whatever fails, the temporary file, which
+// and renames it over dst, once check, given the temporary file's path,
+// finds nothing wrong with it.  Whatever fails, the temporary file, which
 // nothing else made, is removed, and dst is as it was; one that can't be
 // removed is a TempFileLeftError among the errors, naming it.
-func cloneOver(src *os.File, dst string) (err error) {
+func cloneOver(src *os.File, dst string, check func(clone string) error) (err error) {
 	tmp, err := os.CreateTemp(fixpath(filepath.Dir(dst)), cloneTempPattern)
 	if err != nil {
 		return err
@@ -134,6 +137,9 @@ func cloneOver(src *os.File, dst string) (err error) {
 	err = cloneContents(tmp, src)
 	err = errors.Join(err, tmp.Close())
 	if err != nil {
+		return err
+	}
+	if err = check(tmp.Name()); err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), fixpath(dst))

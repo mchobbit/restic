@@ -23,13 +23,14 @@ func TestRestoreExactBtrfs(t *testing.T) {
 
 	src, dst := filepath.Join(mnt, "src"), filepath.Join(mnt, "dst")
 	rtest.OK(t, os.WriteFile(src, []byte("probe"), 0o644))
-	rtest.OK(t, fs.CloneFile(src, dst, 5))
+	rtest.OK(t, fs.CloneFile(src, dst, 5, unchecked))
 	rtest.OK(t, os.Link(dst, src+"2"))
 	cloned, err := fs.BreakHardLink(dst)
 	rtest.OK(t, err)
 	rtest.Assert(t, cloned, "a hard link on btrfs not broken by a clone")
 
 	t.Run("CloneFrom", TestRestoreExactCloneFrom)
+	t.Run("CloneFromOtherContents", TestRestoreExactCloneFromOtherContents)
 	t.Run("OverAMatchingTree", TestRestoreExactOverAMatchingTree)
 	t.Run("HardLinks", TestRestoreExactHardLinks)
 	t.Run("HardLinksKept", TestRestoreExactHardLinksKept)

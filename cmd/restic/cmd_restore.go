@@ -99,9 +99,11 @@ func (opts *RestoreOptions) AddFlags(f *pflag.FlagSet) {
 		f.BoolVar(&opts.OwnershipByName, "ownership-by-name", false, "restore file ownership by user name and group name (except POSIX ACLs)")
 	}
 	// BackOtter: for bko-holt's btrfs snapshots, each a snapshot of a tree
-	// restored before, as rustic-bko's (internal/restorer/exact.go).
+	// restored before, as rustic-bko's (internal/restorer/exact.go).  Its
+	// load looks for the word "compared" in the help of --clone-from: older
+	// builds, which lack it, clone whatever has the size.  Keep it there.
 	f.BoolVar(&opts.Exact, "exact", false, "make the target exactly the snapshot, writing only what differs: implies --delete and --overwrite always (existing files verified blob by blob); a file with other names gets a name of its own first, unless they are exactly its hard links in the snapshot; an entry whose metadata already matches is left untouched")
-	f.StringVar(&opts.CloneFrom, "clone-from", "", "with --exact, `PATH=DIR`: files whose contents the snapshot's PATH has, restored at DIR (unchanged since), are cloned from there instead of written")
+	f.StringVar(&opts.CloneFrom, "clone-from", "", "with --exact, `PATH=DIR`: files whose contents the snapshot's PATH has, restored at DIR, are cloned from there, each clone compared with the backup, instead of written")
 	// BackOtter: bko-holt's main restore, whose target holds other
 	// subvolumes (not fresh) and whose root's metadata the backup holds only
 	// once its alias is left out.

@@ -403,7 +403,7 @@ func TestRestoreExactCloneFailsSparse(t *testing.T) {
 	rtest.OK(t, err)
 	live := filepath.Join(top, "live")
 	probe := filepath.Join(top, "probe")
-	reflinks := fs.CloneFile(filepath.Join(live, "f"), probe, size) == nil
+	reflinks := fs.CloneFile(filepath.Join(live, "f"), probe, size, unchecked) == nil
 	_ = os.Remove(probe)
 
 	liveTree, err := data.FindTreeDirectory(ctx, repo, sn.Tree, "/live")

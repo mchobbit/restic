@@ -328,6 +328,9 @@ func TestRestoreExact(t *testing.T) {
 	}
 }
 
+// unchecked is a check of a clone (fs.CloneFile) that takes any.
+func unchecked(string) error { return nil }
+
 // --clone-from: a file whose contents the source has is cloned from there
 // where the file system clones, and written where it doesn't; either way it
 // comes back right.  Nothing inside the target is cloned from.
@@ -356,7 +359,7 @@ func TestRestoreExactCloneFrom(t *testing.T) {
 	snapTree, snapNode, err := data.FindTreeDirectoryNode(ctx, repo, sn.Tree, "/snap")
 	rtest.OK(t, err)
 	live := filepath.Join(top, "live")
-	reflinks := fs.CloneFile(filepath.Join(live, "pkg"), filepath.Join(top, "probe"), int64(len("package v2"))) == nil
+	reflinks := fs.CloneFile(filepath.Join(live, "pkg"), filepath.Join(top, "probe"), int64(len("package v2")), unchecked) == nil
 	rtest.OK(t, os.RemoveAll(filepath.Join(top, "probe")))
 
 	// a new target, and one seeded with the live tree's other contents
@@ -402,6 +405,81 @@ func TestRestoreExactCloneFrom(t *testing.T) {
 	res := NewRestorer(repo, &liveSn, Options{Exact: true})
 	res.CloneSources = sources
 	exactRestoreWith(t, res, live)
+}
+
+// --clone-from clones a file only from one with the snapshot's contents, not
+// from any file at its path with its size, or its mtime too (one hidden
+// below a mount point at the backup).  The others are written from the
+// repository, over what is there too, with one warning for them all, though
+// they are cloned in two batches, the last one full or not; no temporary
+// file is left.
+func TestRestoreExactCloneFromOtherContents(t *testing.T) {
+	defer func(orig int) { cloneBatch = orig }(cloneBatch)
+	var reflinks bool
+	for _, cloneBatch = range []int{2, 3} {
+		reflinks = restoreExactCloneFromOtherContents(t)
+	}
+	if !reflinks {
+		t.Skip("no reflinks here: the files were written, no clone was checked")
+	}
+}
+
+func restoreExactCloneFromOtherContents(t *testing.T) (reflinks bool) {
+	mtime := time.Date(2026, 12, 25, 13, 26, 0, 0, time.UTC)
+	files := map[string]Node{}
+	for _, name := range []string{"mtime", "over", "right", "size"} {
+		files[name] = File{DataParts: []string{"first blob of ", name}, ModTime: mtime}
+	}
+	repo := repository.TestRepository(t)
+	sn, _ := saveSnapshot(t, repo, Snapshot{Nodes: map[string]Node{
+		"live": Dir{Nodes: files},
+		"snap": Dir{Nodes: files},
+	}}, noopGetGenericAttributes)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	top := rtest.TempDir(t)
+	_, err := NewRestorer(repo, sn, Options{}).RestoreTo(ctx, top)
+	rtest.OK(t, err)
+	live, dst := filepath.Join(top, "live"), filepath.Join(top, "dst")
+	reflinks = fs.CloneFile(filepath.Join(live, "size"), filepath.Join(top, "probe"), 18, unchecked) == nil
+	rtest.OK(t, os.RemoveAll(filepath.Join(top, "probe")))
+	rtest.OK(t, os.Mkdir(dst, 0o755))
+	rtest.OK(t, os.WriteFile(filepath.Join(dst, "over"), []byte("first blob of OVER"), 0o644))
+	for _, name := range []string{"mtime", "over", "size"} {
+		rtest.OK(t, os.WriteFile(filepath.Join(live, name), []byte("first blob of "+strings.ToUpper(name)), 0o644))
+	}
+	rtest.OK(t, os.Chtimes(filepath.Join(live, "mtime"), mtime, mtime))
+
+	liveTree, err := data.FindTreeDirectory(ctx, repo, sn.Tree, "/live")
+	rtest.OK(t, err)
+	snapSn := *sn
+	snapSn.Tree, err = data.FindTreeDirectory(ctx, repo, sn.Tree, "/snap")
+	rtest.OK(t, err)
+	res := NewRestorer(repo, &snapSn, Options{Exact: true})
+	res.CloneSources, err = NewCloneSources(ctx, repo, *liveTree, live, dst)
+	rtest.OK(t, err)
+	rtest.Equals(t, len(files), res.CloneSources.Len(), "all are there, of their size")
+	var warnings []string
+	res.Warn = func(msg string) { warnings = append(warnings, msg) }
+	exactRestoreWith(t, res, dst)
+
+	entries, err := os.ReadDir(dst)
+	rtest.OK(t, err)
+	rtest.Equals(t, len(files), len(entries), "nothing else")
+	for name := range files {
+		data, err := os.ReadFile(filepath.Join(dst, name))
+		rtest.OK(t, err)
+		rtest.Equals(t, "first blob of "+name, string(data))
+	}
+	cloned, _ := res.Cloned()
+	if !reflinks {
+		rtest.Equals(t, uint64(0), cloned)
+		return false
+	}
+	rtest.Equals(t, uint64(1), cloned)
+	rtest.Equals(t, 1, len(warnings), "warnings")
+	rtest.Assert(t, strings.Contains(warnings[0], "3 files, the first "+string(filepath.Separator)+"mtime"), "%v", warnings)
+	return true
 }
 
 // Under --exact an SELinux label the node hasn't got that can't be removed

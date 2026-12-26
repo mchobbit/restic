@@ -9,7 +9,8 @@ package restorer
 // write reaches an entry that already matches, and none reaches the other
 // names of a hard-linked file.  --clone-from gives it files whose contents
 // were restored elsewhere on the same file system, cloned whole instead of
-// written.
+// written; each clone is compared with the file's blobs before it takes the
+// file's place.
 
 import (
 	"bytes"
@@ -27,6 +28,8 @@ import (
 	"github.com/restic/restic/internal/errors"
 	"github.com/restic/restic/internal/fs"
 	"github.com/restic/restic/internal/restic"
+
+	"golang.org/x/sync/errgroup"
 )
 
 // selinuxLabel is the extended attribute that holds a file's SELinux label.
@@ -81,7 +84,8 @@ func (c *CloneSources) Len() int {
 // NewCloneSources returns the regular files of the snapshot's tree tree (a
 // directory's), restored at dir, by their contents: those of their size that
 // are there now, but none at or below dest, the restore's target, when that
-// is inside dir.  dir must hold the tree as restored, unchanged since; the
+// is inside dir.  dir should hold the tree as restored, unchanged since: a
+// file with other contents is found out only once it is cloned.  The
 // target doesn't (a snapper snapshot inside the subvolume cloned from,
 // seeded from it until restored): a file there would be cloned onto
 // itself, or give another file its seeded contents.  The tree is walked
@@ -282,31 +286,113 @@ func (res *Restorer) cloneOK(node *data.Node, location string) bool {
 	return !hasXfsOpts
 }
 
-// cloneFromSources clones the contents of the file node at target, which the
-// restore would write, from a file restored elsewhere that has them
-// (CloneSources), if any, and tells whether it did.  A clone that fails
-// leaves target as it was (fs.CloneFile), for the restore to write; one that
-// left its temporary file in the target says so, in a warning naming it.
-func (res *Restorer) cloneFromSources(node *data.Node, target, location string) bool {
-	if !res.opts.Exact || res.opts.DryRun {
-		return false
+// cloneSource returns the file restored elsewhere (CloneSources) that the
+// contents of the file node, which the restore would write, are cloned from,
+// if there is one.
+func (res *Restorer) cloneSource(node *data.Node, location string) (string, bool) {
+	if !res.opts.Exact {
+		return "", false
 	}
 	src, ok := res.CloneSources.Get(node.Content)
-	if !ok || !res.cloneOK(node, location) {
-		return false
-	}
-	res.changeDir(filepath.Dir(target))
-	if err := fs.CloneFile(src, target, int64(node.Size)); err != nil {
-		debug.Log("%v not cloned from %v: %v", target, src, err)
-		var left *fs.TempFileLeftError
-		if errors.As(err, &left) {
-			res.warn(fmt.Sprintf("%v: not cloned from %v, and its clone's %v", location, src, left))
+	return src, ok && res.cloneOK(node, location)
+}
+
+// fileToClone is a file the restore clones from one restored elsewhere, src
+// (cloneFiles), or else writes: with fileRestorer.addFile's arguments.
+type fileToClone struct {
+	src, target, location string
+	node                  *data.Node
+	matches               *fileState
+	sparse, fresh         bool
+	// err is why it wasn't cloned, and differs whether the clone was made,
+	// but hadn't node's contents (or couldn't be read).
+	err     error
+	differs bool
+}
+
+// cloneBatch is how many files RestoreTo queues for cloneFiles, whose nodes
+// it holds until then; replaced by tests.
+var cloneBatch = 10_000
+
+// cloneFiles clones files, as many at once as VerifyFiles reads, as each
+// clone is read and compared with its node's blobs (verifyFile) before it
+// takes the file's place: what is at src may be another file of that size
+// (one below a mount point at the backup), or have changed.  It returns
+// those that weren't cloned, which are as they were (fs.CloneFile), for the
+// restore to write.  One that left its temporary file in the target is a
+// warning naming it; those that hadn't the contents are counted, for
+// warnNotCloned.
+func (res *Restorer) cloneFiles(ctx context.Context, files []*fileToClone) (failed []*fileToClone, err error) {
+	work := make(chan *fileToClone)
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		defer close(work)
+		for _, f := range files {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case work <- f:
+			}
 		}
-		return false
+		return nil
+	})
+	for range nVerifyWorkers {
+		g.Go(func() error {
+			var buf []byte
+			for f := range work {
+				f.err = fs.CloneFile(f.src, f.target, int64(f.node.Size), func(clone string) (err error) {
+					_, buf, err = res.verifyFile(ctx, clone, f.node, true, false, buf)
+					f.differs = err != nil
+					return err
+				})
+				if f.err == nil {
+					action := ActionFileUpdated
+					if f.matches == nil {
+						action = ActionFileRestored
+					}
+					res.opts.Progress.AddProgress(f.location, action, f.node.Size, f.node.Size)
+				}
+			}
+			return ctx.Err()
+		})
 	}
-	res.clonedFiles++
-	res.clonedBytes += node.Size
-	return true
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+
+	for _, f := range files {
+		if f.err == nil {
+			res.clonedFiles++
+			res.clonedBytes += f.node.Size
+			continue
+		}
+		debug.Log("%v not cloned from %v: %v", f.target, f.src, f.err)
+		var left *fs.TempFileLeftError
+		if errors.As(f.err, &left) {
+			res.warn(fmt.Sprintf("%v: not cloned from %v, and its clone's %v", f.location, f.src, left))
+		}
+		if f.differs {
+			if res.notCloned == 0 {
+				res.firstNotCloned = f.location
+			}
+			res.notCloned++
+		}
+		failed = append(failed, f)
+	}
+	return failed, nil
+}
+
+// warnNotCloned says, once for the whole restore, how many files weren't
+// cloned as their source hadn't their contents, or couldn't be read.
+func (res *Restorer) warnNotCloned() {
+	if res.notCloned == 0 {
+		return
+	}
+	files := "1 file,"
+	if res.notCloned > 1 {
+		files = fmt.Sprintf("%d files, the first", res.notCloned)
+	}
+	res.warn(fmt.Sprintf("--clone-from: written from the backup, not cloned, as the file there has other contents or can't be read: %v %v", files, res.firstNotCloned))
 }
 
 // Cloned returns the number of files the restore cloned (--clone-from) and

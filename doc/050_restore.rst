@@ -206,11 +206,12 @@ btrfs snapshot of a tree restored before):
   ``<snapshot>:<subfolder>``.
 
 ``--clone-from PATH=DIR`` (with ``--exact`` only) walks the same snapshot's tree at
-``PATH`` and takes every regular file there that ``DIR`` holds, restored and
-unchanged since; a file the restore would write whose contents (the list of its
-blobs) one of those has is cloned whole from it (``FICLONE``) and then given its own
-metadata. The clone is made in a new temporary file and renamed over the file, so
-a clone that fails leaves it as it was, and the restore writes what differs.
+``PATH`` and takes every regular file there that ``DIR`` holds, with its size; a
+file the restore would write whose contents (the list of its blobs) one of those
+has is cloned whole from it (``FICLONE``) and then given its own metadata. The clone
+is made in a new temporary file, compared with the file's blobs and renamed over the
+file, so a clone that fails, or has other contents, leaves it as it was, and the
+restore writes what differs.
 Nothing at or below the target is cloned from, and no file onto itself. Only Linux
 clones; elsewhere every file is written.
 
