@@ -39,13 +39,32 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   with OS-prefixed names, so stock restic can still read and restore every
   snapshot (it warns once about the unknown attributes and skips them):
   - `freebsd.file_flags`: FreeBSD's `chflags(1)` flags (`st_flags`), all
-    but `SF_SNAPSHOT`.  On ZFS (statfs's `f_fstypename` `zfs`), which
-    gives every file it creates or writes to `uarch` (`UF_ARCHIVE`, the
-    DOS archive flag), only when they aren't `uarch` alone, and then even
-    when they are none: a file whose archive flag was cleared keeps that,
-    as 0, as with `linux.zfs_dos_flags`.  Elsewhere whenever there are
-    any, `uarch` alone too (no other file system sets it by itself), but
-    not none.  A restore sets whatever the attribute holds.
+    but `SF_SNAPSHOT`.  On ZFS, which gives every file it creates or writes
+    to `uarch` (`UF_ARCHIVE`, the DOS archive flag), only when they aren't
+    `uarch` alone, and then even when they are none: a file whose archive
+    flag was cleared keeps that, as 0, as with `linux.zfs_dos_flags`.
+    Elsewhere whenever there are any, `uarch` alone too (no other file
+    system sets it by itself), but not none.  A restore sets whatever the
+    attribute holds.  What is on ZFS is looked up once per file system, by
+    rustic-bko's rule, any of: statfs's `f_fstypename` is `zfs`;
+    `lpathconf(2)` gives 512 for `_PC_MIN_HOLE_SIZE`, as ZFS before OpenZFS
+    2.4 always does (FreeBSD 13 and 14, MidnightBSD 4); a file or directory
+    answers ZFS's project ioctl, which it has on FreeBSD from OpenZFS 2.4 on.
+    The last two are for a nullfs mount of ZFS, as a jail's, and new in
+    0.20.0+backotter.7: until then a backup through nullfs lost every cleared
+    archive flag, and on OpenZFS 2.4 and later every ZFS project ID.
+    - Snapshots made that way don't have them: restored by any version, those
+      files come back with `uarch`.  A new backup keeps them.
+    - Such a snapshot has `uarch` alone recorded for the other files, which
+      never matches on ZFS, so every `restore --exact` of it sets their
+      metadata again.  That is harmless.
+    - The first such backup after the upgrade writes the directories' tree
+      blobs again, since `uarch` alone is no longer recorded and a cleared
+      flag is.  File data isn't written again.
+    - Not known to be ZFS, so a cleared archive flag is still lost: ZFS over
+      NFS; and, from OpenZFS 2.4 on, through nullfs, a file that can't be
+      opened (or whose directory can't), until another file of that file
+      system could be.
   - `linux.inode_flags`: the `chattr(1)` flags (`FS_IOC_GETFLAGS`), limited to
     those a user can set.
   - `freebsd.acl_access`, `freebsd.acl_default`: POSIX.1e ACLs (UFS mounted
