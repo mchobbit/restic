@@ -3,8 +3,10 @@ package fs
 import (
 	"errors"
 	"maps"
+	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/restic/restic/internal/data"
@@ -148,4 +150,52 @@ func TestFillACLsBothSystems(t *testing.T) {
 	rtest.Assert(t, netbsdACLs.fillACLs(&data.Node{}, false, func(int) ([]aclEntry, error) {
 		return nil, errors.New("no")
 	}) != nil, "no error")
+}
+
+// Only a file system without ACLs is passed over: an ACL that may not be read
+// is an error, not "no ACL", and it hides neither another error nor an ACL
+// that can be read.
+func TestFillACLsRefusedReadIsAnError(t *testing.T) {
+	// errnos are those of the NFSv4 or access ACL, and of the default ACL.
+	fill := func(nfs4 bool, errnos ...syscall.Errno) (*data.Node, error) {
+		node := &data.Node{Type: data.NodeTypeDir}
+		return node, freebsdACLs.fillACLs(node, nfs4, func(typ int) ([]aclEntry, error) {
+			errno := errnos[0]
+			if typ == aclTypeDefault {
+				errno = errnos[1]
+			}
+			if errno != 0 {
+				return nil, &os.PathError{Op: "__acl_get_link", Path: "d", Err: errno}
+			}
+			return make([]aclEntry, 4), nil
+		})
+	}
+
+	for _, errno := range []syscall.Errno{syscall.EOPNOTSUPP, syscall.ENOTSUP, syscall.EINVAL} {
+		for _, nfs4 := range []bool{true, false} {
+			node, err := fill(nfs4, errno, errno)
+			rtest.OK(t, err)
+			rtest.Equals(t, 0, len(node.GenericAttributes))
+		}
+	}
+	for _, errno := range []syscall.Errno{syscall.EACCES, syscall.EPERM, syscall.EIO} {
+		_, err := fill(true, errno)
+		rtest.Assert(t, errors.Is(err, errno), "NFSv4 ACL: expected %v, got %v", errno, err)
+		// What "restore --exact" makes of it, alone and beside another error.
+		rtest.Assert(t, (WithoutRefusedACLs(err) == nil) == (errno != syscall.EIO), "%v: refusal: %v", errno, errno == syscall.EIO)
+		err = WithoutRefusedACLs(errors.Join(errors.Join(syscall.EBUSY, err), nil))
+		rtest.Assert(t, errors.Is(err, syscall.EBUSY), "%v hides another error: %v", errno, err)
+
+		node, err := fill(false, errno, 0)
+		rtest.Assert(t, errors.Is(err, errno), "access ACL: expected %v, got %v", errno, err)
+		_, ok := node.GenericAttributes[freebsdACLs.aclDefault]
+		rtest.Assert(t, ok, "%v of the access ACL hides the default ACL", errno)
+
+		// Neither ACL's error hides the other's.
+		for _, errnos := range [][]syscall.Errno{{errno, syscall.EINVAL}, {syscall.EINVAL, errno}, {errno, syscall.EBUSY}} {
+			_, err = fill(false, errnos...)
+			rtest.Assert(t, errors.Is(err, errno), "%v: expected %v, got %v", errnos, errno, err)
+		}
+		rtest.Assert(t, errors.Is(err, syscall.EBUSY), "the default ACL's error is hidden: %v", err)
+	}
 }

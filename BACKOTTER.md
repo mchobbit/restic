@@ -70,6 +70,14 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
   - `freebsd.acl_access`, `freebsd.acl_default`: POSIX.1e ACLs (UFS mounted
     `acls`), access and directories' default.
   - `freebsd.acl_nfs4`: NFSv4 ACLs (ZFS, UFS mounted `nfsv4acls`).
+    An ACL that the backup may not read (`EACCES`, `EPERM`: an NFSv4 one
+    that denies the user `read_acl`) is an error of its file, as an extended
+    attribute that can't be read is ("incomplete metadata for ...", exit 3);
+    only a file system without such ACLs (`EOPNOTSUPP`, `ENOTSUP`, `EINVAL`)
+    is passed over quietly.  Up to 0.20.0+backotter.8 only the debug log had
+    the refusal, and the node said the file had no ACL.
+    `restore --exact` still takes a file whose ACL it may not read for one
+    without, and leaves it untouched if all else matches.
   - `freebsd.system_extattrs`: extended attributes in the system namespace
     (restic itself keeps only the user namespace on FreeBSD).
   - `illumos.acl`: ZFS's ACLs on illumos (NFSv4-style ACEs).  An entry for

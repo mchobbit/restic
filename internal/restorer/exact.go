@@ -475,7 +475,8 @@ func (res *Restorer) sameAsNode(now, node *data.Node, owner bool) bool {
 }
 
 // nodeNow returns what a backup with real access times would record for
-// what is at target now, if it can all be read.
+// what is at target now, if it can all be read, but for a FreeBSD or NetBSD
+// ACL that the user may not read: that is taken for none.
 func nodeNow(target string) (*data.Node, bool) {
 	f, err := fs.NewLocal().OpenFile(target, fs.O_NOFOLLOW, true)
 	if err != nil {
@@ -484,6 +485,7 @@ func nodeNow(target string) (*data.Node, bool) {
 	defer func() { _ = f.Close() }()
 	complete := true
 	node, err := f.ToNode(false, func(string, ...any) { complete = false })
+	err = fs.WithoutRefusedACLs(err)
 	if err != nil || node == nil || !complete {
 		debug.Log("metadata of %v not read whole: %v", target, err)
 		return nil, false

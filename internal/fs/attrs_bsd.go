@@ -103,8 +103,9 @@ func lpathconf(path string, name int) (int, error) {
 	return int(r), nil
 }
 
-// unsupported tells errors that mean the file system or the user can't have
-// this kind of metadata, rather than that reading it failed.
+// unsupported tells errors listing the system extended attributes that mean
+// the file system or the user can't have them, rather than that reading them
+// failed: only root may list that namespace.  Not for ACLs: aclNoACLs.
 func unsupported(err error) bool {
 	return errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) ||
 		errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
@@ -205,18 +206,9 @@ func nodeFillACLs(node *data.Node, path string) error {
 	} else if v, err := lpathconf(path, osACLs.pcACLExtended); err != nil || v != 1 {
 		return nil // no ACLs on this file system
 	}
-	err := osACLs.fillACLs(node, nfs4, func(typ int) ([]aclEntry, error) {
+	return osACLs.fillACLs(node, nfs4, func(typ int) ([]aclEntry, error) {
 		return getACL(path, typ)
 	})
-	return ignoreUnsupported(path, err)
-}
-
-func ignoreUnsupported(path string, err error) error {
-	if unsupported(err) {
-		debug.Log("no ACL for %v: %v", path, err)
-		return nil
-	}
-	return err
 }
 
 // nodeRestoreOSAttributes restores the system extended attributes, and on

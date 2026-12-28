@@ -1,9 +1,13 @@
 package fs
 
 import (
+	"os"
 	"slices"
+	"syscall"
 
 	"github.com/restic/restic/internal/data"
+	"github.com/restic/restic/internal/debug"
+	"github.com/restic/restic/internal/errors"
 )
 
 // FreeBSD ACLs as <sys/acl.h> has them, and the part of FreeBSD's ACL code
@@ -97,36 +101,68 @@ var netbsdACLs = bsdACLSystem{
 	aclNFS4:        data.TypeNetBSDACLNFS4,
 }
 
+// aclNoACLs tells errors reading an ACL that mean the file system has none of
+// that type, rather than that reading it failed.  A refusal (EACCES where an
+// NFSv4 ACL denies the user read_acl, EPERM) is not among them: such an ACL is
+// there, and whoever can't read it says so.
+func aclNoACLs(err error) bool {
+	return errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EINVAL)
+}
+
+// refusedACLError is a refusal to read an ACL, in the errors of a file.
+type refusedACLError struct {
+	err error
+}
+
+func (e *refusedACLError) Error() string {
+	return e.err.Error()
+}
+
+func (e *refusedACLError) Unwrap() error {
+	return e.err
+}
+
+// WithoutRefusedACLs returns the errors in err, a file's from ToNode, but for
+// the refusals to read its FreeBSD or NetBSD ACLs.  "restore --exact" takes
+// such a file for one without an ACL, and leaves it untouched if all else
+// matches.
+func WithoutRefusedACLs(err error) error {
+	rest, _ := splitErrors(err, func(err error) bool {
+		var refused *refusedACLError
+		return errors.As(err, &refused)
+	})
+	return rest
+}
+
 // fillACLs keeps those of a file's ACLs that say more than its mode in
 // node's generic attributes: its NFSv4 ACL if nfs4 says the file system has
 // those, else its POSIX.1e access ACL and a directory's default ACL.  get
-// reads the file's ACL of a type; its errors are returned as they are.
+// reads the file's ACL of a type; its errors are returned, a refusal as a
+// refusedACLError, but for those that mean there is none (aclNoACLs).
 func (sys *bsdACLSystem) fillACLs(node *data.Node, nfs4 bool, get func(typ int) ([]aclEntry, error)) error {
-	if nfs4 {
-		acl, err := get(aclTypeNFS4)
-		if err != nil || nfs4IsTrivial(acl) {
+	keep := func(typ int, attr data.GenericAttributeType, isMode func(acl []aclEntry) bool) error {
+		acl, err := get(typ)
+		if err != nil && aclNoACLs(err) {
+			debug.Log("no ACL: %v", err)
+			return nil
+		}
+		if errors.Is(err, os.ErrPermission) {
+			return &refusedACLError{err}
+		}
+		if err != nil || isMode(acl) {
 			return err
 		}
-		return node.SetGenericAttribute(sys.aclNFS4, acl)
+		return node.SetGenericAttribute(attr, acl)
 	}
-	acl, err := get(aclTypeAccess)
-	if err != nil {
-		return err
+	if nfs4 {
+		return keep(aclTypeNFS4, sys.aclNFS4, nfs4IsTrivial)
 	}
 	// Three entries are just the mode: user_obj, group_obj and other.
-	if len(acl) > 3 {
-		if err := node.SetGenericAttribute(sys.aclAccess, acl); err != nil {
-			return err
-		}
-	}
+	err := keep(aclTypeAccess, sys.aclAccess, func(acl []aclEntry) bool { return len(acl) <= 3 })
 	if node.Type != data.NodeTypeDir {
-		return nil
-	}
-	acl, err = get(aclTypeDefault)
-	if err != nil || len(acl) == 0 {
 		return err
 	}
-	return node.SetGenericAttribute(sys.aclDefault, acl)
+	return errors.Join(err, keep(aclTypeDefault, sys.aclDefault, func(acl []aclEntry) bool { return len(acl) == 0 }))
 }
 
 // nfs4ModeFromACL is acl_nfs4_sync_mode_from_acl(): the permission bits of a
