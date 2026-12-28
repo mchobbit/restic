@@ -7,8 +7,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/restic/restic/internal/data"
+	"github.com/restic/restic/internal/errors"
 )
 
 // illumos ACLs, as ZFS keeps them: NFSv4-style ACEs (ace_t in <sys/acl.h>),
@@ -127,6 +129,14 @@ func aceIsTrivial(acl []aceEntry) bool {
 		}
 	}
 	return true
+}
+
+// aceNoACLs tells errors reading an ACL that mean the file system has no such
+// ACLs, rather than that reading it failed.  A refusal (EACCES where the ACL
+// denies the user read_acl, EPERM) is not among them: such an ACL is there,
+// and whoever can't read it says so.
+func aceNoACLs(err error) bool {
+	return errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EINVAL)
 }
 
 // aceTrivialACL is acl_trivial_create() from illumos' acl_common.c: the

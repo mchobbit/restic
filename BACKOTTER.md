@@ -106,6 +106,14 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     `write_acl`, `write_owner`, `write_attributes` or `write_xattr`.  An
     ACL that says a mode's rights in other entries, as OpenSolaris gave
     every file, is kept too: that costs a little space, never metadata.
+    An ACL that the backup may not read (`EACCES`, `EPERM`: one that denies
+    the user `read_acl`) is an error of its file, as an extended attribute
+    that can't be read is ("incomplete metadata for ...", exit 3), and so is
+    an extended attribute's; only a file system without such ACLs
+    (`ENOSYS`, `ENOTSUP`, `EINVAL`) is passed over quietly.  A restore says
+    so too of an ACL that should come off but may not be read: an error, or
+    a warning when not running as root (S2).  Up to 0.20.0+backotter.7 only
+    the debug log had any of these, and the node said the file had no ACL.
     Two kinds of file in a dataset that OpenZFS wrote on Linux with
     `acltype=posix` don't come back as they were there, as with earlier
     versions.  One whose ACL is narrower than its mode (`chmod 644 f;

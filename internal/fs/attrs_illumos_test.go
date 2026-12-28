@@ -57,7 +57,7 @@ func TestClearACLs(t *testing.T) {
 		for _, a := range all {
 			rtest.OK(t, a.set(odd))
 		}
-		ClearACLs(node, path)
+		rtest.OK(t, ClearACLs(node, path))
 		for _, a := range all {
 			acl, err := a.get()
 			rtest.OK(t, err)

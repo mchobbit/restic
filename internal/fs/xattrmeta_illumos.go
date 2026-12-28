@@ -21,43 +21,49 @@ import (
 
 // nodeFillXattrMeta records the metadata of each extended attribute of the
 // file at path.  An attribute that can't be read is left out, as its value
-// is (nodeFillExtendedAttributes warns about that); an ACL that can't be
-// read too.
-func nodeFillXattrMeta(node *data.Node, path string, sids *sidNamer) {
+// is (nodeFillExtendedAttributes warns about that).  The ACLs that can't be
+// read, of attributes that can be opened, are the errors.
+func nodeFillXattrMeta(node *data.Node, path string, sids *sidNamer) error {
 	dir, err := attrDir(path)
 	if dir == nil {
 		if err != nil {
 			debug.Log("no extended attributes for %v: %v", path, err)
 		}
-		return
+		return nil
 	}
 	defer func() { _ = dir.Close() }()
 	names, err := attrNames(dir, path)
 	if err != nil {
 		debug.Log("no extended attributes for %v: %v", path, err)
-		return
+		return nil
 	}
 	metas := make(map[string]xattrMeta, len(names))
+	var errs []error
 	for _, name := range names {
-		if meta, ok := readXattrMeta(int(dir.Fd()), path, name, sids); ok {
+		meta, ok, err := readXattrMeta(int(dir.Fd()), path, name, sids)
+		if ok {
 			metas[name] = meta
 		}
+		errs = append(errs, err)
 	}
 	if len(metas) > 0 {
 		_ = node.SetGenericAttribute(data.TypeIllumosXattrMeta, metas)
 	}
+	return errors.Join(errs...)
 }
 
 // readXattrMeta returns the metadata of the attribute name in dirfd, the
-// attribute directory of path, and whether it could read it.
-func readXattrMeta(dirfd int, path, name string, sids *sidNamer) (xattrMeta, bool) {
+// attribute directory of path, whether it could read it, and the error of an
+// ACL that it couldn't; not one that opening the attribute gives, as reading
+// its value gives that too.
+func readXattrMeta(dirfd int, path, name string, sids *sidNamer) (xattrMeta, bool, error) {
 	var st unix.Stat_t
 	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		debug.Log("fstatat %v: %v", attrPath(path, name), err)
-		return xattrMeta{}, false
+		return xattrMeta{}, false, nil
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return xattrMeta{}, false
+		return xattrMeta{}, false, nil
 	}
 	meta := xattrMeta{
 		UID:   st.Uid,
@@ -69,31 +75,31 @@ func readXattrMeta(dirfd int, path, name string, sids *sidNamer) (xattrMeta, boo
 	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		debug.Log("no ACL for %v: %v", attrPath(path, name), err)
-		return meta, true
+		return meta, true, nil
 	}
 	defer func() { _ = unix.Close(fd) }()
-	entries, err := fdACL(fd, attrPath(path, name)).get()
+	entries, err := fdACL(fd, attrPath(path, name)).read()
 	if err != nil {
-		debug.Log("no ACL for %v: %v", attrPath(path, name), err)
-		return meta, true
+		return meta, true, err
 	}
 	meta.ACL = aceRecorded(entries, meta.Mode, false, sids.aces)
-	return meta, true
+	return meta, true, nil
 }
 
 // clearXattrACLs is ClearACLs for the extended attributes of the file at path:
 // those that nodeRestoreXattrMeta gives their metadata, and that have no ACL
 // in it.
-func clearXattrACLs(node *data.Node, path string) {
+func clearXattrACLs(node *data.Node, path string) error {
 	var metas map[string]xattrMeta
 	if ok, err := node.GenericAttribute(data.TypeIllumosXattrMeta, &metas); !ok || err != nil {
-		return
+		return nil // nodeRestoreXattrMeta says so
 	}
 	dir, _ := attrDir(path)
 	if dir == nil {
-		return
+		return nil
 	}
 	defer func() { _ = dir.Close() }()
+	var errs []error
 	for _, attr := range node.ExtendedAttributes {
 		meta, ok := metas[attr.Name]
 		if !ok || len(meta.ACL) > 0 {
@@ -103,9 +109,10 @@ func clearXattrACLs(node *data.Node, path string) {
 		if err != nil {
 			continue // one the file hasn't yet has nothing to take off
 		}
-		clearACL(fdACL(fd, attrPath(path, attr.Name)), meta.Mode, false)
+		errs = append(errs, clearACL(fdACL(fd, attrPath(path, attr.Name)), meta.Mode, false))
 		_ = unix.Close(fd)
 	}
+	return errors.Join(errs...)
 }
 
 // nodeRestoreXattrMeta gives the extended attributes of the file at path,

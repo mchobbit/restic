@@ -8,11 +8,27 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"syscall"
 	"testing"
 
 	"github.com/restic/restic/internal/data"
 	rtest "github.com/restic/restic/internal/test"
 )
+
+// Only a file system without ACLs is passed over: an ACL that may not be read
+// is an error, not "no ACL".
+func TestACERefusedReadIsAnError(t *testing.T) {
+	for _, test := range []struct {
+		errno  syscall.Errno
+		noACLs bool
+	}{
+		{syscall.ENOSYS, true}, {syscall.ENOTSUP, true}, {syscall.EINVAL, true},
+		{syscall.EACCES, false}, {syscall.EPERM, false}, {syscall.EIO, false},
+	} {
+		err := &os.PathError{Op: "acl ACE_GETACL", Path: "f", Err: test.errno}
+		rtest.Assert(t, aceNoACLs(err) == test.noACLs, "%v: no ACLs: %v", err, !test.noACLs)
+	}
+}
 
 func TestACEIsTrivial(t *testing.T) {
 	// What ls -V shows ZFS on illumos giving a new 0644 file.

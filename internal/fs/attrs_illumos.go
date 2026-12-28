@@ -109,12 +109,8 @@ func fdACL(fd int, path string) aclCall {
 	}}
 }
 
-// getACE reads the ACEs of the file at path; acl(2) follows symlinks, which
-// have no ACL of their own anyway.
-func getACE(path string) ([]aceEntry, error) {
-	return pathACL(path).get()
-}
-
+// get reads the ACEs; acl(2) follows symlinks, which have no ACL of their own
+// anyway.
 func (a aclCall) get() ([]aceEntry, error) {
 	n, err := a.call(aceGetACLCnt, 0, nil)
 	if err != nil {
@@ -154,11 +150,15 @@ func (a aclCall) set(entries []aceEntry) error {
 	return nil
 }
 
-// unsupported tells errors that mean the file system or the user can't have
-// this kind of metadata, rather than that reading it failed.
-func unsupported(err error) bool {
-	return errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOTSUP) ||
-		errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
+// read is get, but gives no entries on a file system without such ACLs.  An
+// ACL that the user may not read is an error (aceNoACLs).
+func (a aclCall) read() ([]aceEntry, error) {
+	entries, err := a.get()
+	if err != nil && aceNoACLs(err) {
+		debug.Log("no ACL for %v: %v", a.path, err)
+		return nil, nil
+	}
+	return entries, err
 }
 
 // nodeFillOSAttributes records the SIDs of an owner and group that are
@@ -179,19 +179,14 @@ func nodeFillOSAttributes(node *data.Node, path string, fi *ExtendedFileInfo) er
 	if node.Type == data.NodeTypeSymlink {
 		return sids.report(path)
 	}
-	err := nodeFillACL(node, path, &sids)
-	nodeFillXattrMeta(node, path, &sids)
+	err := errors.Join(nodeFillACL(node, path, &sids), nodeFillXattrMeta(node, path, &sids))
 	nodeFillZFSProject(node, path, fi)
 	return errors.Join(err, sids.report(path))
 }
 
 func nodeFillACL(node *data.Node, path string, sids *sidNamer) error {
-	entries, err := getACE(path)
+	entries, err := pathACL(path).read()
 	if err != nil {
-		if unsupported(err) {
-			debug.Log("no ACL for %v: %v", path, err)
-			return nil
-		}
 		return err
 	}
 	return nodeRecordACL(node, entries, sids.aces)
@@ -308,28 +303,36 @@ func acesWithIDs(attr data.GenericAttributeType, entries []aceEntry) *SIDWarning
 // ClearACLs takes the ACL off the file at path, and off each of its extended
 // attributes, where node has none for it, in a snapshot that would have it
 // (data.Snapshot.MayLackACLs).  It goes before NodeRestoreMetadata, whose
-// chmod(2) can keep that ACL, or fail for it (aceBeforeChmod).  A failure is
-// only logged: chmod(2) needs the same right, so it fails too and says why.
-func ClearACLs(node *data.Node, path string) {
+// chmod(2) can keep that ACL, or fail for it (aceBeforeChmod).  An ACL that
+// may not be read is an error, since it can stay on the file unseen; when not
+// running as root, a warning, as in NodeRestoreMetadata.
+func ClearACLs(node *data.Node, path string) error {
 	if node.Type == data.NodeTypeSymlink {
-		return
+		return nil
 	}
+	var err error
 	if _, ok := node.GenericAttributes[data.TypeIllumosACL]; !ok {
-		clearACL(pathACL(path), uint32(node.Mode.Perm()), node.Type == data.NodeTypeDir)
+		err = clearACL(pathACL(path), uint32(node.Mode.Perm()), node.Type == data.NodeTypeDir)
 	}
-	clearXattrACLs(node, path)
+	err = errors.Join(err, clearXattrACLs(node, path))
+	if err != nil && os.Geteuid() > 0 {
+		err = notRootErrors(path, err)
+	}
+	return err
 }
 
 // clearACL is ClearACLs for one file or directory (dir) or extended attribute,
-// which gets the mode mode next.
-func clearACL(a aclCall, mode uint32, dir bool) {
-	acl, err := a.get()
-	if err == nil {
-		err = a.set(aceBeforeChmod(acl, mode, dir))
-	}
+// which gets the mode mode next.  A failure to set the ACL is only logged:
+// chmod(2) needs the same right, so it fails too and says why.
+func clearACL(a aclCall, mode uint32, dir bool) error {
+	acl, err := a.read()
 	if err != nil {
+		return err
+	}
+	if err := a.set(aceBeforeChmod(acl, mode, dir)); err != nil {
 		debug.Log("ACL of %v not taken off: %v", a.path, err)
 	}
+	return nil
 }
 
 // nodeRestoreACLs restores the ACL.  It runs after the mode is set, since
