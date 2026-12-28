@@ -125,6 +125,12 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     log only: an NFSv3 mount of a ZFS file system gives one (errno -1) for
     every file.  Up to 0.20.0+backotter.7 only the debug log had any of
     these, and the node said the file had no ACL.
+    `restore --exact` still takes a file whose ACL, or an extended
+    attribute's, it may not read for one without, and leaves it untouched if
+    all else matches.  0.20.0+backotter.8 and .9 didn't: they set the
+    metadata again, which could take that ACL off and give an extended
+    attribute another owner.  Only another user's file or attribute is meant:
+    ZFS lets the owner read the ACL, whatever it denies.
     Two kinds of file in a dataset that OpenZFS wrote on Linux with
     `acltype=posix` don't come back as they were there, as with earlier
     versions.  One whose ACL is narrower than its mode (`chmod 644 f;

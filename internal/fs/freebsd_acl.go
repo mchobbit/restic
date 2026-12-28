@@ -123,9 +123,9 @@ func (e *refusedACLError) Unwrap() error {
 }
 
 // WithoutRefusedACLs returns the errors in err, a file's from ToNode, but for
-// the refusals to read its FreeBSD or NetBSD ACLs.  "restore --exact" takes
-// such a file for one without an ACL, and leaves it untouched if all else
-// matches.
+// the refusals to read its ACLs, on FreeBSD, NetBSD and illumos (there also
+// those of its extended attributes).  "restore --exact" takes such a file for
+// one without an ACL, and leaves it untouched if all else matches.
 func WithoutRefusedACLs(err error) error {
 	rest, _ := splitErrors(err, func(err error) bool {
 		var refused *refusedACLError

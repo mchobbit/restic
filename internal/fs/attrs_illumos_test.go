@@ -4,6 +4,7 @@ package fs
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -119,4 +120,58 @@ func TestUnreadACLs(t *testing.T) {
 	// As chmod(2) leaves it.
 	rtest.OK(t, setACE(path, aceTrivialACL(0o644, false)))
 	asUser(func() { rtest.OK(t, UnreadACLs(node, path)) })
+}
+
+// An ACL that denies the user read_acl, a file's or an extended attribute's,
+// is an error of its file, but for "restore --exact" (WithoutRefusedACLs),
+// which gets a node without that ACL.  Needs root, and ZFS as TestClearACLs.
+func TestFillRefusedACL(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("not running as root")
+	}
+	dir := t.TempDir()
+	rtest.OK(t, os.Chmod(filepath.Dir(dir), 0o755)) // MkdirTemp's is 0700
+	const user = 60001                              // nobody
+	denied := append([]aceEntry{{Who: user, Mask: aceReadACL, Type: aceAccessDenied}}, aceTrivialACL(0o644, false)...)
+
+	for _, attr := range []bool{false, true} {
+		path := filepath.Join(dir, fmt.Sprintf("file-%v", attr))
+		rtest.OK(t, os.WriteFile(path, nil, 0o644))
+		a := pathACL(path)
+		if attr {
+			rtest.OK(t, setxattr(path, "note", []byte("v")))
+			f, err := openAttr(path, "note", unix.O_RDONLY)
+			rtest.OK(t, err)
+			defer func() { _ = f.Close() }()
+			a = fdACL(int(f.Fd()), f.Name())
+		}
+		if err := a.set(denied); err != nil {
+			t.Skipf("can't set an ACL (not ZFS?): %v", err)
+		}
+
+		hasACL := func(node *data.Node) bool {
+			_, ok := node.GenericAttributes[data.TypeIllumosACL]
+			var metas map[string]xattrMeta
+			_, err := node.GenericAttribute(data.TypeIllumosXattrMeta, &metas)
+			rtest.OK(t, err)
+			rtest.Equals(t, attr, len(metas) == 1)
+			return ok || len(metas["note"].ACL) > 0
+		}
+		fill := func() (*data.Node, error) {
+			node := &data.Node{Type: data.NodeTypeFile, Mode: 0o644}
+			fi, err := os.Lstat(path)
+			rtest.OK(t, err)
+			return node, nodeFillOSAttributes(node, path, ExtendedStat(fi))
+		}
+		node, err := fill()
+		rtest.OK(t, err)
+		rtest.Assert(t, hasACL(node), "attribute %v: root's backup has no ACL", attr)
+
+		rtest.OK(t, unix.Seteuid(user))
+		node, err = fill()
+		rtest.OK(t, unix.Seteuid(0))
+		rtest.Assert(t, errors.Is(err, unix.EACCES), "attribute %v: expected EACCES, got %v", attr, err)
+		rtest.OK(t, WithoutRefusedACLs(err))
+		rtest.Assert(t, !hasACL(node), "attribute %v: an ACL that the user may not read", attr)
+	}
 }

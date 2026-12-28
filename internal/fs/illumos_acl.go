@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/restic/restic/internal/data"
+	"github.com/restic/restic/internal/debug"
 	"github.com/restic/restic/internal/errors"
 )
 
@@ -137,6 +139,20 @@ func aceIsTrivial(acl []aceEntry) bool {
 // and whoever can't read it says so.
 func aceNoACLs(err error) bool {
 	return errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EINVAL)
+}
+
+// aceReadError returns err, from reading an ACL, as the error of its file:
+// none if it means that there is no ACL (aceNoACLs), and a refusal as a
+// refusedACLError, as fillACLs does on FreeBSD and NetBSD.
+func aceReadError(err error) error {
+	if aceNoACLs(err) {
+		debug.Log("no ACL: %v", err)
+		return nil
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return &refusedACLError{err}
+	}
+	return err
 }
 
 // aceTrivialACL is acl_trivial_create() from illumos' acl_common.c: the

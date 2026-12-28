@@ -447,7 +447,7 @@ func sameFile(a, b string) bool {
 // (nodeNow) is node, but for what a restore doesn't set (sameMetadata).
 // With --ownership-by-name as root it never matches: the IDs node's names
 // have here may differ from its own.  Anything that can't be read doesn't
-// match.
+// match, but for an ACL that the user may not read (nodeNow).
 func (res *Restorer) metadataMatches(node *data.Node, target string) bool {
 	owner := os.Geteuid() == 0
 	if owner && res.opts.OwnershipByName {
@@ -475,8 +475,8 @@ func (res *Restorer) sameAsNode(now, node *data.Node, owner bool) bool {
 }
 
 // nodeNow returns what a backup with real access times would record for
-// what is at target now, if it can all be read, but for a FreeBSD or NetBSD
-// ACL that the user may not read: that is taken for none.
+// what is at target now, if it can all be read, but for an ACL that the user
+// may not read (fs.WithoutRefusedACLs): that is taken for none.
 func nodeNow(target string) (*data.Node, bool) {
 	f, err := fs.NewLocal().OpenFile(target, fs.O_NOFOLLOW, true)
 	if err != nil {

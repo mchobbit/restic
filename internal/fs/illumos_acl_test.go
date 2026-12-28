@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -16,17 +17,28 @@ import (
 )
 
 // Only a file system without ACLs is passed over: an ACL that may not be read
-// is an error, not "no ACL".
+// is an error, not "no ACL", though "restore --exact" passes over it
+// (WithoutRefusedACLs), and over no other error.
 func TestACERefusedReadIsAnError(t *testing.T) {
+	rtest.OK(t, aceReadError(nil))
 	for _, test := range []struct {
-		errno  syscall.Errno
-		noACLs bool
+		errno           syscall.Errno
+		noACLs, refused bool
 	}{
-		{syscall.ENOSYS, true}, {syscall.ENOTSUP, true}, {syscall.EINVAL, true},
-		{syscall.EACCES, false}, {syscall.EPERM, false}, {syscall.EIO, false},
+		{syscall.ENOSYS, true, false}, {syscall.ENOTSUP, true, false}, {syscall.EINVAL, true, false},
+		{syscall.EACCES, false, true}, {syscall.EPERM, false, true}, {syscall.EIO, false, false},
 	} {
-		err := &os.PathError{Op: "acl ACE_GETACL", Path: "f", Err: test.errno}
-		rtest.Assert(t, aceNoACLs(err) == test.noACLs, "%v: no ACLs: %v", err, !test.noACLs)
+		read := &os.PathError{Op: "acl ACE_GETACL", Path: "f", Err: test.errno}
+		err := aceReadError(read)
+		if test.noACLs {
+			rtest.OK(t, err)
+			continue
+		}
+		rtest.Assert(t, errors.Is(err, test.errno), "expected %v, got %v", test.errno, err)
+		rtest.Equals(t, read.Error(), err.Error())
+		rtest.Assert(t, (WithoutRefusedACLs(err) == nil) == test.refused, "%v: refusal: %v", err, !test.refused)
+		err = WithoutRefusedACLs(errors.Join(errors.Join(syscall.EBUSY, err), nil))
+		rtest.Assert(t, errors.Is(err, syscall.EBUSY), "%v hides another error: %v", test.errno, err)
 	}
 }
 

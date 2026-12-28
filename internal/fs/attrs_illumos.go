@@ -151,14 +151,10 @@ func (a aclCall) set(entries []aceEntry) error {
 }
 
 // read is get, but gives no entries on a file system without such ACLs.  An
-// ACL that the user may not read is an error (aceNoACLs).
+// ACL that the user may not read is an error (aceReadError).
 func (a aclCall) read() ([]aceEntry, error) {
 	entries, err := a.get()
-	if err != nil && aceNoACLs(err) {
-		debug.Log("no ACL for %v: %v", a.path, err)
-		return nil, nil
-	}
-	return entries, err
+	return entries, aceReadError(err)
 }
 
 // nodeFillOSAttributes records the SIDs of an owner and group that are
