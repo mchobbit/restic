@@ -57,7 +57,7 @@ func TestClearACLs(t *testing.T) {
 		for _, a := range all {
 			rtest.OK(t, a.set(odd))
 		}
-		rtest.OK(t, ClearACLs(node, path))
+		rtest.Assert(t, !ClearACLs(node, path), "an ACL that root may not read")
 		for _, a := range all {
 			acl, err := a.get()
 			rtest.OK(t, err)
@@ -71,4 +71,52 @@ func TestClearACLs(t *testing.T) {
 	// A node with one: nodeRestoreACLs replaces the file's.
 	rtest.OK(t, node.SetGenericAttribute(data.TypeIllumosACL, odd))
 	rtest.Equals(t, odd, cleared()[0])
+}
+
+// Only a refusal to read an ACL is reported.  Any other error is logged, such
+// as errno -1, which an NFSv3 mount of a ZFS file system gives for every file.
+func TestClearACLRefused(t *testing.T) {
+	for errno, want := range map[unix.Errno]bool{unix.EACCES: true, unix.EPERM: true,
+		unix.Errno(0xffffffff): false, unix.EIO: false, unix.ENOSYS: false} {
+		a := aclCall{"acl", "f", func(cmd int, _ int, _ *rawACE) (int, error) {
+			if cmd == aceGetACLCnt {
+				return 3, nil
+			}
+			return -1, errno
+		}}
+		rtest.Assert(t, clearACL(a, 0o644, false) == want, "%v: refused: %v", errno, !want)
+	}
+}
+
+// An ACL that the user may not read is a warning only if it stays: chmod(2)
+// takes it off under aclmode=discard.  Needs root, and ZFS as TestClearACLs.
+func TestUnreadACLs(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("not running as root")
+	}
+	dir := t.TempDir()
+	rtest.OK(t, os.Chmod(filepath.Dir(dir), 0o755)) // MkdirTemp's is 0700
+	path := filepath.Join(dir, "file")
+	rtest.OK(t, os.WriteFile(path, nil, 0o600))
+	const user = 60001 // nobody
+	denied := append([]aceEntry{{Who: user, Mask: aceReadACL, Type: aceAccessDenied}}, aceTrivialACL(0o644, false)...)
+	if err := setACE(path, denied); err != nil {
+		t.Skipf("can't set an ACL (not ZFS?): %v", err)
+	}
+	node := &data.Node{Type: data.NodeTypeFile, Mode: 0o644}
+	asUser := func(f func()) {
+		rtest.OK(t, unix.Seteuid(user))
+		defer func() { rtest.OK(t, unix.Seteuid(0)) }()
+		f()
+	}
+
+	asUser(func() {
+		rtest.Assert(t, ClearACLs(node, path), "the refusal isn't told")
+		var w *NotRootWarning
+		err := UnreadACLs(node, path)
+		rtest.Assert(t, errors.As(err, &w), "expected a *NotRootWarning, got %v", err)
+	})
+	// As chmod(2) leaves it.
+	rtest.OK(t, setACE(path, aceTrivialACL(0o644, false)))
+	asUser(func() { rtest.OK(t, UnreadACLs(node, path)) })
 }

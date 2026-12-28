@@ -86,10 +86,10 @@ func readXattrMeta(dirfd int, path, name string, sids *sidNamer) (xattrMeta, boo
 	return meta, true, nil
 }
 
-// clearXattrACLs is ClearACLs for the extended attributes of the file at path:
-// those that nodeRestoreXattrMeta gives their metadata, and that have no ACL
-// in it.
-func clearXattrACLs(node *data.Node, path string) error {
+// xattrACLsToClear is aclsToClear for the extended attributes of the file at
+// path: those that nodeRestoreXattrMeta gives their metadata, and that have no
+// ACL in it.
+func xattrACLsToClear(node *data.Node, path string, do func(a aclCall, mode uint32, dir bool) error) error {
 	var metas map[string]xattrMeta
 	if ok, err := node.GenericAttribute(data.TypeIllumosXattrMeta, &metas); !ok || err != nil {
 		return nil // nodeRestoreXattrMeta says so
@@ -106,10 +106,14 @@ func clearXattrACLs(node *data.Node, path string) error {
 			continue
 		}
 		fd, err := unix.Openat(int(dir.Fd()), attr.Name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		if err != nil {
+		if errors.Is(err, unix.ENOENT) {
 			continue // one the file hasn't yet has nothing to take off
 		}
-		errs = append(errs, clearACL(fdACL(fd, attrPath(path, attr.Name)), meta.Mode, false))
+		if err != nil {
+			errs = append(errs, &os.PathError{Op: "openat", Path: attrPath(path, attr.Name), Err: err})
+			continue
+		}
+		errs = append(errs, do(fdACL(fd, attrPath(path, attr.Name)), meta.Mode, false))
 		_ = unix.Close(fd)
 	}
 	return errors.Join(errs...)

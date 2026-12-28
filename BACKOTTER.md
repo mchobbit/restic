@@ -111,9 +111,12 @@ restores; rustic-bko follows the same rule).  So, for a stock snapshot:
     that can't be read is ("incomplete metadata for ...", exit 3), and so is
     an extended attribute's; only a file system without such ACLs
     (`ENOSYS`, `ENOTSUP`, `EINVAL`) is passed over quietly.  A restore says
-    so too of an ACL that should come off but may not be read: an error, or
-    a warning when not running as root (S2).  Up to 0.20.0+backotter.7 only
-    the debug log had any of these, and the node said the file had no ACL.
+    so too of an ACL that should come off but may not be read, neither before
+    nor after the mode is set (which can take it off): an error, or a warning
+    when not running as root (S2).  Any other error there goes to the debug
+    log only: an NFSv3 mount of a ZFS file system gives one (errno -1) for
+    every file.  Up to 0.20.0+backotter.7 only the debug log had any of
+    these, and the node said the file had no ACL.
     Two kinds of file in a dataset that OpenZFS wrote on Linux with
     `acltype=posix` don't come back as they were there, as with earlier
     versions.  One whose ACL is narrower than its mode (`chmod 644 f;

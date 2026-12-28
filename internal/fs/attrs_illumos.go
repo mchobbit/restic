@@ -303,36 +303,62 @@ func acesWithIDs(attr data.GenericAttributeType, entries []aceEntry) *SIDWarning
 // ClearACLs takes the ACL off the file at path, and off each of its extended
 // attributes, where node has none for it, in a snapshot that would have it
 // (data.Snapshot.MayLackACLs).  It goes before NodeRestoreMetadata, whose
-// chmod(2) can keep that ACL, or fail for it (aceBeforeChmod).  An ACL that
-// may not be read is an error, since it can stay on the file unseen; when not
-// running as root, a warning, as in NodeRestoreMetadata.
-func ClearACLs(node *data.Node, path string) error {
-	if node.Type == data.NodeTypeSymlink {
+// chmod(2) can keep that ACL, or fail for it (aceBeforeChmod).  It returns
+// whether the user may not read one of those ACLs.  chmod(2) can still take
+// that one off: UnreadACLs, after it, tells.
+func ClearACLs(node *data.Node, path string) (refused bool) {
+	_ = aclsToClear(node, path, func(a aclCall, mode uint32, dir bool) error {
+		refused = clearACL(a, mode, dir) || refused
 		return nil
-	}
-	var err error
-	if _, ok := node.GenericAttributes[data.TypeIllumosACL]; !ok {
-		err = clearACL(pathACL(path), uint32(node.Mode.Perm()), node.Type == data.NodeTypeDir)
-	}
-	err = errors.Join(err, clearXattrACLs(node, path))
+	})
+	return refused
+}
+
+// UnreadACLs returns the errors of the ACLs that ClearACLs should take off and
+// that can't be read now that the file has its metadata: they can stay on the
+// file unseen.  When not running as root a refusal is a warning, as in
+// NodeRestoreMetadata.
+func UnreadACLs(node *data.Node, path string) error {
+	err := aclsToClear(node, path, func(a aclCall, _ uint32, _ bool) error {
+		_, err := a.read()
+		return err
+	})
 	if err != nil && os.Geteuid() > 0 {
 		err = notRootErrors(path, err)
 	}
 	return err
 }
 
-// clearACL is ClearACLs for one file or directory (dir) or extended attribute,
-// which gets the mode mode next.  A failure to set the ACL is only logged:
-// chmod(2) needs the same right, so it fails too and says why.
-func clearACL(a aclCall, mode uint32, dir bool) error {
-	acl, err := a.read()
-	if err != nil {
-		return err
+// aclsToClear calls do for the ACL of the file at path, and of each of its
+// extended attributes, where node has none for it, with the mode it gets and
+// whether it is a directory's.  It returns do's errors, and those of the
+// attributes that can't be opened.
+func aclsToClear(node *data.Node, path string, do func(a aclCall, mode uint32, dir bool) error) error {
+	if node.Type == data.NodeTypeSymlink {
+		return nil
 	}
-	if err := a.set(aceBeforeChmod(acl, mode, dir)); err != nil {
+	var err error
+	if _, ok := node.GenericAttributes[data.TypeIllumosACL]; !ok {
+		err = do(pathACL(path), uint32(node.Mode.Perm()), node.Type == data.NodeTypeDir)
+	}
+	return errors.Join(err, xattrACLsToClear(node, path, do))
+}
+
+// clearACL is ClearACLs for one file or directory (dir) or extended attribute,
+// which gets the mode mode next.  Any failure but a refusal to read the ACL is
+// only logged: chmod(2) needs the same right as setting it, so it fails too
+// and says why, and an NFSv3 mount of a ZFS file system can't give the ACL of
+// any file (errno -1).
+func clearACL(a aclCall, mode uint32, dir bool) (refused bool) {
+	acl, err := a.read()
+	refused = errors.Is(err, os.ErrPermission)
+	if err == nil {
+		err = a.set(aceBeforeChmod(acl, mode, dir))
+	}
+	if err != nil {
 		debug.Log("ACL of %v not taken off: %v", a.path, err)
 	}
-	return nil
+	return refused
 }
 
 // nodeRestoreACLs restores the ACL.  It runs after the mode is set, since
